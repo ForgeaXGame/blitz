@@ -134,8 +134,15 @@ impl<'a> ImageLayerStyles<'a> {
 
 impl ElementCx<'_, '_> {
     pub(super) fn draw_background(&self, scene: &mut impl PaintScene) {
+        self.draw_background_with_images(scene, &self.element.background_images);
+    }
+
+    pub(super) fn draw_background_with_images(
+        &self,
+        scene: &mut impl PaintScene,
+        image_data: &[Option<ImageResourceData>],
+    ) {
         let bg_styles = &self.style.get_background();
-        let image_data = &self.element.background_images;
         let layer_count = bg_styles.background_image.0.len();
 
         // The background color is clipped by the clip of the last layer in the list

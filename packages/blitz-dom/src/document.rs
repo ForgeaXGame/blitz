@@ -2560,6 +2560,29 @@ impl BaseDocument {
         rect: BoundingRect,
         ancestor: Option<NodeId>,
     ) -> BoundingRect {
+        let transform = self.client_transform(node_id, ancestor);
+        let bounds = transform.transform_rect_bbox(kurbo::Rect::new(
+            rect.x,
+            rect.y,
+            rect.x + rect.width,
+            rect.y + rect.height,
+        ));
+        let origin = ancestor.map_or((0.0, 0.0), |ancestor| {
+            let (position, layout) = self.physical_unrounded_geometry(ancestor);
+            (
+                f64::from(position.x + layout.border.left) - self.viewport_scroll().x,
+                f64::from(position.y + layout.border.top) - self.viewport_scroll().y,
+            )
+        });
+        BoundingRect {
+            x: bounds.x0 - origin.0,
+            y: bounds.y0 - origin.1,
+            width: bounds.width(),
+            height: bounds.height(),
+        }
+    }
+
+    fn client_transform(&self, node_id: NodeId, ancestor: Option<NodeId>) -> kurbo::Affine {
         let mut transform = kurbo::Affine::IDENTITY;
         let mut current = Some(node_id);
         let scale = self.viewport().scale_f64();
@@ -2583,25 +2606,21 @@ impl BaseDocument {
                 .or(node.parent)
                 .or(node.shadow_host_id());
         }
-        let bounds = transform.transform_rect_bbox(kurbo::Rect::new(
-            rect.x,
-            rect.y,
-            rect.x + rect.width,
-            rect.y + rect.height,
-        ));
-        let origin = ancestor.map_or((0.0, 0.0), |ancestor| {
-            let (position, layout) = self.physical_unrounded_geometry(ancestor);
-            (
-                f64::from(position.x + layout.border.left) - self.viewport_scroll().x,
-                f64::from(position.y + layout.border.top) - self.viewport_scroll().y,
-            )
-        });
-        BoundingRect {
-            x: bounds.x0 - origin.0,
-            y: bounds.y0 - origin.1,
-            width: bounds.width(),
-            height: bounds.height(),
+        transform
+    }
+
+    /// Project a viewport CSS point into an element's untransformed border box.
+    pub fn viewport_to_local_point(&self, id: NodeId, x: f64, y: f64) -> Option<kurbo::Point> {
+        if !self.get_node(id)?.has_boxes() {
+            return None;
         }
+        let (position, _) = self.physical_unrounded_geometry(id);
+        let origin = kurbo::Point::new(
+            f64::from(position.x) - self.viewport_scroll().x,
+            f64::from(position.y) - self.viewport_scroll().y,
+        );
+        let local = self.client_transform(id, None).inverse() * kurbo::Point::new(x, y);
+        local.is_finite().then_some((local - origin).to_point())
     }
 
     /// CSSOM View's `offsetLeft`/`offsetTop`/`offsetWidth`/`offsetHeight` as a single rect:

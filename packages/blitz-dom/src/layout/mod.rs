@@ -17,10 +17,9 @@ use stylo_taffy::TaffyStyloStyle;
 use taffy::{
     AxisStaticEdge, AxisStaticPosition, BlockContext, CoreStyle as _, DetailedLayoutInfo,
     FlexDirection, LayoutContainingBlock, LayoutPartialTree, MaybeMath as _, MaybeResolve as _,
-    NodeId, OofCandidate,
-    ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree, compute_block_layout,
-    compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_leaf_layout,
-    compute_oof_layout, prelude::*,
+    NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree,
+    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
+    compute_leaf_layout, compute_oof_layout, prelude::*,
 };
 
 pub(crate) mod construct;
@@ -277,10 +276,10 @@ impl LayoutPassState<'_> {
 
         let mut inputs = inputs;
         if matches!(
-            node.element_data().map(|element| element.name.local.as_ref()),
+            node.element_data()
+                .map(|element| element.name.local.as_ref()),
             Some("input" | "textarea" | "select")
-        )
-            && inputs.available_space.width == AvailableSpace::MinContent
+        ) && inputs.available_space.width == AvailableSpace::MinContent
             && inputs.known_dimensions.width.is_none()
         {
             let style = node.layout_style();
@@ -971,7 +970,15 @@ impl RoundTree for LayoutPassState<'_> {
     }
 
     fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        *self.node_from_id_mut(node_id).final_layout_mut() = *layout;
+        let node = self.node_from_id_mut(node_id);
+        // Taffy snaps border insets to whole CSS pixels. Preserve the unrounded
+        // thickness as in the physical writing-mode traversal.
+        #[cfg(not(feature = "writing-mode"))]
+        let layout = &Layout {
+            border: node.unrounded_layout().border,
+            ..*layout
+        };
+        *node.final_layout_mut() = *layout;
     }
 
     fn is_out_of_flow(&self, node_id: NodeId) -> bool {
