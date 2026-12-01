@@ -655,10 +655,11 @@ pub(crate) fn stroke_text<'a>(
                         None,
                     );
                 }
+                // Positive font slant leans right at the top in paint's y-down coordinates.
                 let glyph_xform = run
                     .synthesis()
                     .skew()
-                    .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+                    .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
                 let embolden = glyph_embolden(font_size, scale, run.synthesis().embolden());
                 let stroke =
                     Stroke::new(styles.clone__webkit_text_stroke_width().to_f64_px() * scale);
@@ -738,7 +739,7 @@ pub(crate) fn stroke_text<'a>(
                 let synthesis = run.synthesis();
                 let glyph_xform = synthesis
                     .skew()
-                    .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+                    .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
 
                 let css_font_size = font_size as f64 / scale;
 
