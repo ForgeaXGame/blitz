@@ -269,6 +269,8 @@ pub struct BaseDocument {
     pub(crate) validation_message: Option<crate::validation::ValidationMessage>,
     /// The node which is currently active (if any)
     pub(crate) active_node_id: Option<NodeId>,
+    hovered_number_stepper: Option<(NodeId, i32)>,
+    pressed_number_stepper: Option<(NodeId, i32)>,
     /// The node which recieved a mousedown event (if any)
     pub(crate) mousedown_node_id: Option<NodeId>,
     /// The last time a mousedown was made (for double-click detection)
@@ -484,6 +486,8 @@ impl BaseDocument {
             keyboard_focus: true,
             validation_message: None,
             active_node_id: None,
+            hovered_number_stepper: None,
+            pressed_number_stepper: None,
             mousedown_node_id: None,
             has_active_animations: false,
             subdoc_is_animating: false,
@@ -975,6 +979,12 @@ impl BaseDocument {
         }
         if self.active_node_id == Some(node_id) {
             self.active_node_id = self.nearest_surviving_element_ancestor(node_id);
+        }
+        if self.hovered_number_stepper.is_some_and(|(id, _)| id == node_id) {
+            self.hovered_number_stepper = None;
+        }
+        if self.pressed_number_stepper.is_some_and(|(id, _)| id == node_id) {
+            self.pressed_number_stepper = None;
         }
         if self.focus_node_id == Some(node_id) {
             let shell_provider = self.shell_provider.clone();
@@ -1904,6 +1914,9 @@ impl BaseDocument {
         }
 
         self.active_node_id = active_node_id;
+        self.pressed_number_stepper = self
+            .hovered_number_stepper
+            .filter(|&(id, _)| id == hover_node_id);
 
         true
     }
@@ -1976,6 +1989,7 @@ impl BaseDocument {
     }
 
     pub fn unactive_node(&mut self) -> bool {
+        self.pressed_number_stepper = None;
         let Some(active_node_id) = self.active_node_id.take() else {
             return false;
         };
@@ -2128,6 +2142,12 @@ impl BaseDocument {
 
         let (hit, scrollbar) = self.hit_with_scrollbar(x, y);
         let scrollbar_changed = self.update_scrollbar_hover(scrollbar);
+        let stepper = if scrollbar.is_none() {
+            hit.as_ref().and_then(|hit| self.number_stepper_part(hit))
+        } else {
+            None
+        };
+        let stepper_changed = self.set_number_stepper_hover(stepper);
 
         // Store both the precise layout node that was hit (transient: used for
         // cursor/style queries) and its canonical DOM target (persistent: must
@@ -2144,13 +2164,13 @@ impl BaseDocument {
 
         // Return early if the new node is the same as the already-hovered node
         if hover_node_id == self.hover_node_id {
-            if hit_changed {
+            if hit_changed || stepper_changed {
                 // The canonical target is unchanged (so no restyle is needed)
                 // but the precise hit node changed, which can change the cursor
                 // (e.g. moving between text and non-text within one element).
                 self.shell_provider.set_cursor(self.get_cursor());
             }
-            return scrollbar_changed;
+            return scrollbar_changed || stepper_changed;
         }
 
         let old_node_path = self.maybe_node_element_ancestors(self.hover_node_id);
@@ -2183,9 +2203,10 @@ impl BaseDocument {
         // hover state against it.
         self.last_client_pointer_position = None;
         self.hover_hit_node_id = None;
+        let stepper_changed = self.set_number_stepper_hover(None);
 
         let Some(hover_node_id) = self.hover_node_id else {
-            return false;
+            return stepper_changed;
         };
 
         let old_node_path = self.maybe_node_element_ancestors(Some(hover_node_id));
@@ -2439,6 +2460,43 @@ impl BaseDocument {
         }
     }
 
+    /// Desktop number controls reveal the buttons on hover or focus. On
+    /// devices without hover, the buttons are available before the first tap.
+    pub fn number_stepper_visible(&self, node: &Node) -> bool {
+        use style::servo::media_features::PointerCapabilities;
+        node.is_hovered()
+            || node.is_focussed()
+            || !self
+                .stylist
+                .device()
+                .primary_pointer_capabilities()
+                .contains(PointerCapabilities::HOVER)
+    }
+
+    /// Signed step for a point in either half of a number input's painted control.
+    pub fn number_stepper_part(&self, hit: &HitResult) -> Option<(NodeId, i32)> {
+        let node = self.get_node(hit.node_id)?;
+        let rect = node.number_stepper_rect()?;
+        let point = kurbo::Point::new(f64::from(hit.x), f64::from(hit.y));
+        rect.contains(point)
+            .then(|| (node.id, if point.y < rect.center().y { 1 } else { -1 }))
+    }
+
+    pub fn set_number_stepper_hover(&mut self, part: Option<(NodeId, i32)>) -> bool {
+        if self.hovered_number_stepper == part {
+            return false;
+        }
+        self.hovered_number_stepper = part;
+        self.shell_provider.request_redraw();
+        true
+    }
+
+    /// The hovered direction and whether that same direction is held down.
+    pub fn number_stepper_feedback(&self, id: NodeId) -> Option<(i32, bool)> {
+        let hovered = self.hovered_number_stepper.filter(|&(node, _)| node == id)?;
+        Some((hovered.1, self.pressed_number_stepper == Some(hovered)))
+    }
+
     /// Resolve the element's used scheme using the same device as CSS system colors.
     pub fn style_uses_dark_color_scheme(&self, style: &style::properties::ComputedValues) -> bool {
         self.stylist
@@ -2469,6 +2527,10 @@ impl BaseDocument {
         let style = node.primary_styles()?;
         let user_select = style.clone_user_select();
         let keyword = style.clone_cursor().keyword;
+
+        if self.number_stepper_feedback(node_id).is_some() && node.number_stepper_rect().is_some() {
+            return Some(CursorIcon::Pointer);
+        }
 
         // Return cursor from style if it is non-auto
         if keyword != CursorKind::Auto {

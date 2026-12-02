@@ -155,37 +155,51 @@ impl ElementCx<'_, '_> {
         if self.node.local_name() != "input" {
             return;
         }
-        if let Some(rect) = self.node.number_stepper_rect() {
+        if let Some(rect) = self
+            .node
+            .number_stepper_rect()
+            .filter(|_| self.context.dom.number_stepper_visible(self.node))
+        {
             let rect = kurbo::Rect::new(
                 rect.x0 * self.scale,
                 rect.y0 * self.scale,
                 rect.x1 * self.scale,
                 rect.y1 * self.scale,
             );
-            scene.fill(
-                Fill::NonZero,
-                self.transform,
-                Color::from_rgb8(239, 239, 239),
-                None,
-                &rect,
-            );
-            for (direction, y) in [
-                (-1.0, rect.y0 + rect.height() / 4.0),
-                (1.0, rect.y1 - rect.height() / 4.0),
+            let (face, hover, pressed, arrow_color) = if self.control_has_dark_scheme() {
+                (
+                    Color::from_rgb8(59, 59, 59),
+                    Color::from_rgb8(78, 78, 78),
+                    Color::from_rgb8(102, 102, 102),
+                    Color::from_rgb8(224, 224, 224),
+                )
+            } else {
+                (
+                    Color::from_rgb8(239, 239, 239),
+                    Color::from_rgb8(220, 220, 220),
+                    Color::from_rgb8(190, 190, 190),
+                    Color::from_rgb8(128, 128, 128),
+                )
+            };
+            scene.fill(Fill::NonZero, self.transform, face, None, &rect);
+            let feedback = self.context.dom.number_stepper_feedback(self.node.id);
+            let middle = rect.center().y;
+            for (step, part) in [
+                (1, Rect::new(rect.x0, rect.y0, rect.x1, middle)),
+                (-1, Rect::new(rect.x0, middle, rect.x1, rect.y1)),
             ] {
-                let x = rect.center().x;
+                if let Some((_, held)) = feedback.filter(|&(hovered, _)| hovered == step) {
+                    let color = if held { pressed } else { hover };
+                    scene.fill(Fill::NonZero, self.transform, color, None, &part);
+                }
+                let direction = -f64::from(step);
+                let Point { x, y } = part.center();
                 let mut arrow = BezPath::new();
                 arrow.move_to((x - 4.0 * self.scale, y - direction * 1.5 * self.scale));
                 arrow.line_to((x + 4.0 * self.scale, y - direction * 1.5 * self.scale));
                 arrow.line_to((x, y + direction * 2.5 * self.scale));
                 arrow.close_path();
-                scene.fill(
-                    Fill::NonZero,
-                    self.transform,
-                    Color::from_rgb8(128, 128, 128),
-                    None,
-                    &arrow,
-                );
+                scene.fill(Fill::NonZero, self.transform, arrow_color, None, &arrow);
             }
             return;
         }
