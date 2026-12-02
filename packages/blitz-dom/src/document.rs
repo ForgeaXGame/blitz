@@ -2401,6 +2401,13 @@ impl BaseDocument {
         }
     }
 
+    /// Resolve the element's used scheme using the same device as CSS system colors.
+    pub fn style_uses_dark_color_scheme(&self, style: &style::properties::ComputedValues) -> bool {
+        self.stylist
+            .device()
+            .is_dark_color_scheme(style.get_inherited_ui().color_scheme.bits)
+    }
+
     pub fn stylist_device(&mut self) -> &Device {
         self.flush_pending_device_changes();
         self.stylist.device()

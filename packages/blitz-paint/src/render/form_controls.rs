@@ -46,6 +46,10 @@ impl ElementCx<'_, '_> {
         part.draw_border(scene);
     }
 
+    fn control_has_dark_scheme(&self) -> bool {
+        self.context.dom.style_uses_dark_color_scheme(&self.style)
+    }
+
     fn control_accent(&self) -> Color {
         match self.style.clone_accent_color() {
             ColorOrAuto::Auto => Color::from_rgba8(0, 117, 255, 255),
@@ -331,13 +335,25 @@ impl ElementCx<'_, '_> {
         } else {
             Color::WHITE
         };
+        let dark = self.control_has_dark_scheme();
+        let face = if dark {
+            Color::from_rgb8(59, 59, 59)
+        } else {
+            Color::WHITE
+        };
         let background = frame.inset(-0.2 * self.scale).to_rounded_rect(radius);
-        scene.fill(Fill::NonZero, self.transform, contrast, None, &background);
+        scene.fill(Fill::NonZero, self.transform, face, None, &background);
         if radio || !checked {
             let border = if checked {
                 accent_color
             } else if disabled {
-                Color::from_rgb8(170, 170, 170)
+                if dark {
+                    Color::from_rgb8(103, 103, 103)
+                } else {
+                    Color::from_rgb8(170, 170, 170)
+                }
+            } else if dark {
+                Color::from_rgb8(155, 155, 155)
             } else {
                 Color::from_rgb8(118, 118, 118)
             };
@@ -483,14 +499,24 @@ impl super::BlitzDomPainter<'_, '_> {
                 self.initial_y + rect[1] * self.scale,
             ));
             let bounds = kurbo::Rect::new(0.0, 0.0, rect[2] * self.scale, rect[3] * self.scale);
-            scene.fill(Fill::NonZero, transform, Color::WHITE, None, &bounds);
-            scene.stroke(
-                &Stroke::new(self.scale),
-                transform,
-                Color::from_rgba8(100, 100, 100, 255),
-                None,
-                &bounds,
-            );
+            let dark = node
+                .primary_styles()
+                .is_some_and(|style| self.dom.style_uses_dark_color_scheme(&style));
+            let (face, border, selection) = if dark {
+                (
+                    Color::from_rgb8(45, 45, 45),
+                    Color::from_rgb8(100, 100, 100),
+                    Color::from_rgb8(38, 79, 120),
+                )
+            } else {
+                (
+                    Color::WHITE,
+                    Color::from_rgb8(100, 100, 100),
+                    Color::from_rgb8(180, 213, 255),
+                )
+            };
+            scene.fill(Fill::NonZero, transform, face, None, &bounds);
+            scene.stroke(&Stroke::new(self.scale), transform, border, None, &bounds);
             for (index, (option, layout)) in select.choices.iter().enumerate() {
                 let top = index as f64 * select.row_height() * self.scale;
                 if top + select.row_height() * self.scale > bounds.height() {
@@ -500,7 +526,7 @@ impl super::BlitzDomPainter<'_, '_> {
                     scene.fill(
                         Fill::NonZero,
                         transform,
-                        Color::from_rgba8(180, 213, 255, 255),
+                        selection,
                         None,
                         &kurbo::Rect::new(
                             0.0,
