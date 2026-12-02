@@ -789,8 +789,7 @@ impl selectors::Element for BlitzNode<'_> {
 
     fn is_root(&self) -> bool {
         self.parent_node()
-            .and_then(|parent| parent.parent_node())
-            .is_none()
+            .is_some_and(|parent| parent.as_document().is_some())
     }
 
     fn has_custom_state(
