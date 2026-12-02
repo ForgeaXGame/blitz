@@ -456,7 +456,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let clip_path_shape = cx.clip_path_shape();
         let has_clip_path = clip_path_shape.is_some();
         let default_clip = cx.frame.border_box_path();
-        let mut clip_path_for_layer = clip_path_shape.unwrap_or(default_clip);
+        let (mut clip_path_for_layer, clip_fill) =
+            clip_path_shape.unwrap_or((default_clip, Fill::NonZero));
         clip_path_for_layer.apply_affine(Affine::scale(self.scale));
 
         // CSS 2 `clip` property (absolutely positioned elements only). Applies to the whole of
@@ -469,6 +470,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene,
             css_clip_rect.is_some(),
             1.0,
+            Fill::NonZero,
             cx.transform,
             &css_clip_rect.unwrap_or(Rect::ZERO),
             None,
@@ -482,6 +484,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene,
             has_clip_path,
             1.0,
+            clip_fill,
             cx.transform,
             &clip_path_for_layer,
             None,
@@ -522,6 +525,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     scene,
                     has_opacity || filter.is_some() || backdrop_filter.is_some(),
                     opacity,
+                    Fill::NonZero,
                     cx.transform,
                     &effect_layer_clip,
                     filter,
@@ -546,6 +550,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                             scene,
                             should_clip,
                             1.0, // opacity
+                            Fill::NonZero,
                             cx.transform,
                             clip,
                             None,

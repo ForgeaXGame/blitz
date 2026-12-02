@@ -164,6 +164,7 @@ impl ElementCx<'_, '_> {
                 scene,
                 true,
                 1.0,
+                Fill::NonZero,
                 self.transform,
                 &background_clip_path,
                 None,
