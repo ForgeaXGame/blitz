@@ -73,6 +73,7 @@ pub(super) struct ExtraDeviceData {
     prefers_reduced_motion: bool,
     /// Whether the host enables scripting for this document.
     scripting_enabled: bool,
+    safe_area_insets: SideOffsets2D<f32, CSSPixel>,
     /// The capabilities of the primary pointer input
     #[ignore_malloc_size_of = "Pure stack type"]
     primary_pointer_capabilities: PointerCapabilities,
@@ -125,6 +126,7 @@ impl Device {
                 prefers_color_scheme,
                 prefers_reduced_motion: false,
                 scripting_enabled: false,
+                safe_area_insets: SideOffsets2D::zero(),
                 primary_pointer_capabilities,
                 all_pointer_capabilities,
                 font_metrics_provider,
@@ -504,7 +506,12 @@ impl Device {
 
     /// Returns safe area insets
     pub fn safe_area_insets(&self) -> SideOffsets2D<f32, CSSPixel> {
-        SideOffsets2D::zero()
+        self.extra.safe_area_insets
+    }
+
+    /// Updates the embedder-provided insets in CSS pixels.
+    pub fn set_safe_area_insets(&mut self, insets: SideOffsets2D<f32, CSSPixel>) {
+        self.extra.safe_area_insets = insets;
     }
 
     /// Returns true if the given MIME type is supported
