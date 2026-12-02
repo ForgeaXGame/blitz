@@ -1372,15 +1372,15 @@ impl Node {
     }
 
     /// [`hit`](Self::hit), also resolving the innermost overlay scrollbar
-    /// thumb under the point into `scrollbar` during the same descent (so
-    /// thumb hit-testing shares the exact coordinate handling — transforms
+    /// track under the point into `scrollbar` during the same descent (so
+    /// scrollbar hit-testing shares the exact coordinate handling — transforms
     /// included — of every other hit test).
     pub(crate) fn hit_inner(
         &self,
         x: f32,
         y: f32,
         scale: f64,
-        scrollbar: &mut Option<crate::node::ScrollbarRef>,
+        scrollbar: &mut Option<crate::node::ScrollbarHit>,
     ) -> Option<HitResult> {
         use style::computed_values::pointer_events::T as PointerEvents;
         use style::computed_values::visibility::T as Visibility;
@@ -1443,9 +1443,10 @@ impl Node {
         x += self.scroll_offset().x as f32;
         y += self.scroll_offset().y as f32;
 
-        // Descendants overwrite, so the innermost scroll container's thumb
-        // wins. Thumb coords are border-box relative (unscrolled).
+        // Descendants overwrite, so the innermost scrollbar wins.
+        // Scrollbar coordinates are border-box relative (unscrolled).
         if matches_self
+            && !pointer_events_none
             && let Some(sb) = self.scrollbar_at_local(
                 (x - self.scroll_offset().x as f32) as f64,
                 (y - self.scroll_offset().y as f32) as f64,

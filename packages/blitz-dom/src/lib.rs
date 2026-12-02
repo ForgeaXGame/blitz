@@ -185,20 +185,21 @@ pub fn build_font_ctx_with_family(
         ctx.collection
             .append_generic_families(generic, family_ids.iter().copied());
     }
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
     if system_fonts {
-        use parley::fontique::Script;
+        use parley::fontique::{Script, ScriptExt};
 
-        // Common-script text mixes punctuation and symbols, which cannot be
-        // represented by Fontique's single per-script platform sample.
-        let symbol_families = ["Apple Symbols", "Zapf Dingbats", "Arial Unicode MS"]
+        // Fontique selects a platform family per script. Common-script symbols
+        // can need a different system family, even when shaped inside Latin or Han.
+        #[cfg(target_vendor = "apple")]
+        let symbol_names = ["Apple Symbols", "Zapf Dingbats", "Arial Unicode MS"];
+        #[cfg(target_os = "android")]
+        let symbol_names = ["Noto Sans Symbols", "Noto Sans Symbols 2"];
+
+        let symbol_families: Vec<_> = symbol_names
             .into_iter()
             .filter_map(|name| ctx.collection.family_id(name))
-            .collect::<Vec<_>>();
-        // Parley assigns isolated Common characters to Latin and may assign
-        // punctuation to another surrounding script. Keep symbol faces after
-        // each script's existing author and platform fallbacks.
-        use parley::fontique::ScriptExt;
+            .collect();
         for script in [Script::from_bytes(*b"Zyyy")]
             .into_iter()
             .chain(Script::all_samples().iter().map(|(script, _)| *script))

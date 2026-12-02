@@ -115,7 +115,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) root_element_id: Option<NodeId>,
     /// Scrollbar hover/drag state, resolved once per scene like the root element
     #[cfg(feature = "scrollbars")]
-    pub(crate) hovered_scrollbar: Option<blitz_dom::node::ScrollbarRef>,
+    pub(crate) hovered_scrollbar_thumb: Option<blitz_dom::node::ScrollbarRef>,
     #[cfg(feature = "scrollbars")]
     pub(crate) scrollbar_drag_target: Option<blitz_dom::node::ScrollbarRef>,
     pub(crate) layer_manager: LayerManager,
@@ -157,7 +157,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             initial_y,
             root_element_id,
             #[cfg(feature = "scrollbars")]
-            hovered_scrollbar: dom.hovered_scrollbar(),
+            hovered_scrollbar_thumb: dom.hovered_scrollbar_thumb(),
             #[cfg(feature = "scrollbars")]
             scrollbar_drag_target: dom.scrollbar_drag_target(),
             layer_manager,
@@ -339,8 +339,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         };
         let is_image = node
             .element_data()
-            .and_then(|e| e.raster_image_data())
-            .is_some();
+            .is_some_and(|e| e.raster_image_data().is_some() || e.canvas_data().is_some_and(|c| c.texture_size.is_some()));
         let is_sub_doc = node
             .element_data()
             .and_then(|el| el.sub_doc_data())
@@ -456,7 +455,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let clip_path_shape = cx.clip_path_shape();
         let has_clip_path = clip_path_shape.is_some();
         let default_clip = cx.frame.border_box_path();
-        let mut clip_path_for_layer = clip_path_shape.unwrap_or(default_clip);
+        let (mut clip_path_for_layer, clip_fill) =
+            clip_path_shape.unwrap_or((default_clip, Fill::NonZero));
         clip_path_for_layer.apply_affine(Affine::scale(self.scale));
 
         // CSS 2 `clip` property (absolutely positioned elements only). Applies to the whole of
@@ -469,6 +469,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene,
             css_clip_rect.is_some(),
             1.0,
+            Fill::NonZero,
             cx.transform,
             &css_clip_rect.unwrap_or(Rect::ZERO),
             None,
@@ -482,6 +483,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene,
             has_clip_path,
             1.0,
+            clip_fill,
             cx.transform,
             &clip_path_for_layer,
             None,
@@ -522,6 +524,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     scene,
                     has_opacity || filter.is_some() || backdrop_filter.is_some(),
                     opacity,
+                    Fill::NonZero,
                     cx.transform,
                     &effect_layer_clip,
                     filter,
@@ -546,6 +549,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                             scene,
                             should_clip,
                             1.0, // opacity
+                            Fill::NonZero,
                             cx.transform,
                             clip,
                             None,
@@ -735,7 +739,7 @@ impl ElementCx<'_, '_> {
         };
 
         let drag_target = self.context.scrollbar_drag_target;
-        let hovered_thumb = self.context.hovered_scrollbar;
+        let hovered_thumb = self.context.hovered_scrollbar_thumb;
 
         // scrollbar-color doesn't affect overlay visibility: persistence is
         // UA policy, not author styling.
@@ -780,17 +784,15 @@ impl ElementCx<'_, '_> {
 
             let rect = thumb.scale_from_origin(self.scale);
 
-            // Track (only when the author specified a track color)
-            if let Some(track_color) = custom_track {
-                let padding_box = self.frame.padding_box;
-                let track_rect = match axis {
-                    AbsoluteAxis::Horizontal => {
-                        Rect::new(padding_box.x0, rect.y0, padding_box.x1, rect.y1)
-                    }
-                    AbsoluteAxis::Vertical => {
-                        Rect::new(rect.x0, padding_box.y0, rect.x1, padding_box.y1)
-                    }
-                };
+            let this = ScrollbarRef { node_id, axis };
+            let is_active = drag_target == Some(this);
+            let is_hovered = hovered_thumb == Some(this);
+            let track_highlighted = self.context.dom.scrollbar_track_expanded(this);
+            let track_color = custom_track.or_else(|| {
+                track_highlighted.then(|| thumb_rest.multiply_alpha(0.3))
+            });
+            if let Some(track_color) = track_color {
+                let track_rect = self.node.scrollbar_track(axis, thumb).scale_from_origin(self.scale);
                 scene.fill(
                     Fill::NonZero,
                     self.transform,
@@ -800,9 +802,6 @@ impl ElementCx<'_, '_> {
                 );
             }
 
-            let this = ScrollbarRef { node_id, axis };
-            let is_active = drag_target == Some(this);
-            let is_hovered = hovered_thumb == Some(this);
             let color = match custom_thumb {
                 Some(base) if is_active => crate::color::blend_for_contrast(base, ACTIVE_CONTRAST),
                 Some(base) if is_hovered => crate::color::blend_for_contrast(base, HOVER_CONTRAST),
@@ -1153,6 +1152,22 @@ impl ElementCx<'_, '_> {
     }
 
     fn draw_image(&self, scene: &mut impl PaintScene) {
+        if let Some(canvas) = self.element.canvas_data()
+            && let Some([width, height]) = canvas.texture_size
+        {
+            let rect = self.frame.content_box;
+            let transform = self.transform
+                .pre_translate(rect.origin().to_vec2())
+                .pre_scale_non_uniform(rect.width() / f64::from(width), rect.height() / f64::from(height));
+            let image: anyrender::Paint = anyrender::Paint::Custom(Arc::new(crate::CanvasTexture {
+                id: canvas.custom_paint_source_id,
+                width,
+                height,
+            }));
+            scene.fill(Fill::NonZero, transform, &image, None,
+                &Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
+            return;
+        }
         if let Some(image) = self.element.raster_image_data() {
             let x = self.frame.content_box.origin().x;
             let y = self.frame.content_box.origin().y;
