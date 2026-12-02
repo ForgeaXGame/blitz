@@ -115,7 +115,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) root_element_id: Option<NodeId>,
     /// Scrollbar hover/drag state, resolved once per scene like the root element
     #[cfg(feature = "scrollbars")]
-    pub(crate) hovered_scrollbar: Option<blitz_dom::node::ScrollbarRef>,
+    pub(crate) hovered_scrollbar_thumb: Option<blitz_dom::node::ScrollbarRef>,
     #[cfg(feature = "scrollbars")]
     pub(crate) scrollbar_drag_target: Option<blitz_dom::node::ScrollbarRef>,
     pub(crate) layer_manager: LayerManager,
@@ -157,7 +157,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             initial_y,
             root_element_id,
             #[cfg(feature = "scrollbars")]
-            hovered_scrollbar: dom.hovered_scrollbar(),
+            hovered_scrollbar_thumb: dom.hovered_scrollbar_thumb(),
             #[cfg(feature = "scrollbars")]
             scrollbar_drag_target: dom.scrollbar_drag_target(),
             layer_manager,
@@ -740,7 +740,7 @@ impl ElementCx<'_, '_> {
         };
 
         let drag_target = self.context.scrollbar_drag_target;
-        let hovered_thumb = self.context.hovered_scrollbar;
+        let hovered_thumb = self.context.hovered_scrollbar_thumb;
 
         // scrollbar-color doesn't affect overlay visibility: persistence is
         // UA policy, not author styling.
@@ -785,17 +785,15 @@ impl ElementCx<'_, '_> {
 
             let rect = thumb.scale_from_origin(self.scale);
 
-            // Track (only when the author specified a track color)
-            if let Some(track_color) = custom_track {
-                let padding_box = self.frame.padding_box;
-                let track_rect = match axis {
-                    AbsoluteAxis::Horizontal => {
-                        Rect::new(padding_box.x0, rect.y0, padding_box.x1, rect.y1)
-                    }
-                    AbsoluteAxis::Vertical => {
-                        Rect::new(rect.x0, padding_box.y0, rect.x1, padding_box.y1)
-                    }
-                };
+            let this = ScrollbarRef { node_id, axis };
+            let is_active = drag_target == Some(this);
+            let is_hovered = hovered_thumb == Some(this);
+            let track_highlighted = self.context.dom.scrollbar_track_expanded(this);
+            let track_color = custom_track.or_else(|| {
+                track_highlighted.then(|| thumb_rest.multiply_alpha(0.3))
+            });
+            if let Some(track_color) = track_color {
+                let track_rect = self.node.scrollbar_track(axis, thumb).scale_from_origin(self.scale);
                 scene.fill(
                     Fill::NonZero,
                     self.transform,
@@ -805,9 +803,6 @@ impl ElementCx<'_, '_> {
                 );
             }
 
-            let this = ScrollbarRef { node_id, axis };
-            let is_active = drag_target == Some(this);
-            let is_hovered = hovered_thumb == Some(this);
             let color = match custom_thumb {
                 Some(base) if is_active => crate::color::blend_for_contrast(base, ACTIVE_CONTRAST),
                 Some(base) if is_hovered => crate::color::blend_for_contrast(base, HOVER_CONTRAST),

@@ -279,11 +279,10 @@ pub struct BaseDocument {
     pub(crate) click_count: u16,
     /// Whether we're currently in a text selection drag (moved 2px+ from mousedown)
     pub(crate) drag_mode: DragMode,
-    /// The scrollbar thumb currently under the pointer, if any
-    pub(crate) hovered_scrollbar: Option<crate::node::ScrollbarRef>,
-    /// When each scroll container's overlay scrollbars were last shown
-    /// (scrolled, or the pointer left the thumb); drives their fade-out
-    pub(crate) scrollbar_activity: HashMap<NodeId, Instant>,
+    /// The visible scrollbar under the pointer, including its track.
+    pub(crate) hovered_scrollbar: Option<crate::node::ScrollbarHit>,
+    /// Last activity and expanded track for each scroll container.
+    scrollbar_activity: HashMap<NodeId, (Instant, Option<taffy::AbsoluteAxis>)>,
     /// Whether and what kind of scroll animation is currently in progress
     pub(crate) scroll_animation: ScrollAnimationState,
 
@@ -992,7 +991,7 @@ impl BaseDocument {
         }
         if self
             .hovered_scrollbar
-            .is_some_and(|scrollbar| scrollbar.node_id == node_id)
+            .is_some_and(|hit| hit.scrollbar.node_id == node_id)
         {
             self.hovered_scrollbar = None;
         }
@@ -1989,9 +1988,14 @@ impl BaseDocument {
         true
     }
 
-    /// The scrollbar thumb currently under the pointer, if any.
+    /// The visible scrollbar whose track currently contains the pointer.
     pub fn hovered_scrollbar(&self) -> Option<crate::node::ScrollbarRef> {
-        self.hovered_scrollbar
+        self.hovered_scrollbar.map(|hit| hit.scrollbar)
+    }
+
+    /// The visible scrollbar whose thumb currently contains the pointer.
+    pub fn hovered_scrollbar_thumb(&self) -> Option<crate::node::ScrollbarRef> {
+        self.hovered_scrollbar.filter(|hit| hit.on_thumb).map(|hit| hit.scrollbar)
     }
 
     /// The scrollbar thumb currently being dragged, if any.
@@ -2004,11 +2008,11 @@ impl BaseDocument {
 
     /// The current opacity of `node_id`'s overlay scrollbars. They show at
     /// full opacity on scroll and fade out after a delay (Chromium's overlay
-    /// timings); the pointer resting on a thumb, or dragging it, holds them
+    /// timings); the pointer resting on a track, or dragging a thumb, holds them
     /// visible.
     pub fn scrollbar_opacity(&self, node_id: NodeId) -> f32 {
         let interacting = |scrollbar: &crate::node::ScrollbarRef| scrollbar.node_id == node_id;
-        if self.hovered_scrollbar.as_ref().is_some_and(interacting)
+        if self.hovered_scrollbar().as_ref().is_some_and(interacting)
             || self
                 .scrollbar_drag_target()
                 .as_ref()
@@ -2016,36 +2020,54 @@ impl BaseDocument {
         {
             return 1.0;
         }
-        self.scrollbar_activity.get(&node_id).map_or(0.0, |last| {
+        self.scrollbar_activity.get(&node_id).map_or(0.0, |(last, _)| {
             crate::node::scrollbar::opacity_at(last.elapsed())
         })
+    }
+
+    /// Keep the default track visible through the same fade as the thumb.
+    pub fn scrollbar_track_expanded(&self, scrollbar: crate::node::ScrollbarRef) -> bool {
+        self.hovered_scrollbar() == Some(scrollbar)
+            || self.scrollbar_drag_target() == Some(scrollbar)
+            || self.scrollbar_activity.get(&scrollbar.node_id)
+                .is_some_and(|(_, axis)| *axis == Some(scrollbar.axis))
     }
 
     /// Show `node_id`'s overlay scrollbars at full opacity and restart their
     /// fade-out delay.
     pub(crate) fn show_scrollbars(&mut self, node_id: NodeId) {
+        self.restart_scrollbar_fade(node_id, None);
+    }
+
+    pub(crate) fn restart_scrollbar_fade(&mut self, node_id: NodeId, track: Option<taffy::AbsoluteAxis>) {
         if cfg!(feature = "scrollbars") {
-            self.scrollbar_activity.insert(node_id, Instant::now());
+            self.scrollbar_activity.insert(node_id, (Instant::now(), track));
         }
     }
 
     /// Whether any overlay scrollbars are awaiting or animating their
     /// fade-out (so frames must keep rendering until they finish).
     fn scrollbars_animating(&self) -> bool {
+        // Keep scheduling until a resolve step removes the last expired entry
+        // and can paint the fully hidden state.
+        !self.scrollbar_activity.is_empty()
+    }
+
+    pub fn prune_expired_scrollbars(&mut self) -> bool {
         use crate::node::scrollbar::{FADE_DELAY, FADE_DURATION};
+        let previous_count = self.scrollbar_activity.len();
         self.scrollbar_activity
-            .values()
-            .any(|last| last.elapsed() < FADE_DELAY + FADE_DURATION)
+            .retain(|_, (last, _)| last.elapsed() < FADE_DELAY + FADE_DURATION);
+        previous_count != self.scrollbar_activity.len()
     }
 
     /// [`hit`](Self::hit), also resolving the innermost overlay scrollbar
-    /// thumb under the point (shares the traversal, so it costs nothing
-    /// extra).
+    /// track under the point in the same traversal.
     pub(crate) fn hit_with_scrollbar(
         &self,
         x: f32,
         y: f32,
-    ) -> (Option<HitResult>, Option<crate::node::ScrollbarRef>) {
+    ) -> (Option<HitResult>, Option<crate::node::ScrollbarHit>) {
         if TDocument::as_node(&self.root_node())
             .first_element_child()
             .is_none()
@@ -2058,7 +2080,41 @@ impl BaseDocument {
         let hit = self
             .root_element()
             .hit_inner(x, y, self.viewport().scale_f64(), &mut scrollbar);
+        let scrollbar = scrollbar.filter(|scrollbar| {
+            let Some(hit) = hit else { return false };
+            let target = scrollbar.scrollbar.node_id;
+            // A scroller below a hit sibling does not receive pointer input.
+            let mut node = Some(hit.node_id);
+            while let Some(id) = node {
+                if id == target {
+                    return true;
+                }
+                node = self.get_node(id).and_then(|node| node.layout_parent.get());
+            }
+            false
+        });
         (hit, scrollbar)
+    }
+
+    /// Update scrollbar hover independently of DOM element hover and events.
+    pub fn update_scrollbar_hover_at(&mut self, point: Option<(f32, f32)>) -> bool {
+        let hit = point.and_then(|(x, y)| self.hit_with_scrollbar(x, y).1);
+        self.update_scrollbar_hover(hit)
+    }
+
+    fn update_scrollbar_hover(&mut self, hit: Option<crate::node::ScrollbarHit>) -> bool {
+        // Hidden scrollbars only reappear on scrolling.
+        let hit = hit.filter(|hit| self.scrollbar_opacity(hit.scrollbar.node_id) > 0.0);
+        if hit == self.hovered_scrollbar {
+            return false;
+        }
+        let previous = self.hovered_scrollbar();
+        self.hovered_scrollbar = hit;
+        if let Some(previous) = previous.filter(|previous| Some(*previous) != self.hovered_scrollbar()) {
+            self.restart_scrollbar_fade(previous.node_id, Some(previous.axis));
+        }
+        self.shell_provider.request_redraw();
+        true
     }
 
     pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {
@@ -2070,26 +2126,8 @@ impl BaseDocument {
             y: y - self.viewport_scroll().y as f32,
         });
 
-        let (hit, hovered_scrollbar) = self.hit_with_scrollbar(x, y);
-        // A faded-out thumb is not interactive: pointer moves never fade
-        // overlay scrollbars back in (only scrolling shows them).
-        let hovered_scrollbar =
-            hovered_scrollbar.filter(|scrollbar| self.scrollbar_opacity(scrollbar.node_id) > 0.0);
-        // Scrollbar-thumb hover is part of hover state: track it here so a
-        // pointer crossing a thumb restyles it even when the hit node (the
-        // content under the overlay thumb) is unchanged.
-        let scrollbar_changed = hovered_scrollbar != self.hovered_scrollbar;
-        if scrollbar_changed {
-            // Entering a thumb restores full opacity mid-fade; leaving one
-            // restarts the fade-out delay.
-            for scrollbar in [self.hovered_scrollbar, hovered_scrollbar]
-                .into_iter()
-                .flatten()
-            {
-                self.show_scrollbars(scrollbar.node_id);
-            }
-        }
-        self.hovered_scrollbar = hovered_scrollbar;
+        let (hit, scrollbar) = self.hit_with_scrollbar(x, y);
+        let scrollbar_changed = self.update_scrollbar_hover(scrollbar);
 
         // Store both the precise layout node that was hit (transient: used for
         // cursor/style queries) and its canonical DOM target (persistent: must
