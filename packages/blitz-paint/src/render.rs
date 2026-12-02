@@ -339,8 +339,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         };
         let is_image = node
             .element_data()
-            .and_then(|e| e.raster_image_data())
-            .is_some();
+            .is_some_and(|e| e.raster_image_data().is_some() || e.canvas_data().is_some_and(|c| c.texture_size.is_some()));
         let is_sub_doc = node
             .element_data()
             .and_then(|el| el.sub_doc_data())
@@ -1153,6 +1152,22 @@ impl ElementCx<'_, '_> {
     }
 
     fn draw_image(&self, scene: &mut impl PaintScene) {
+        if let Some(canvas) = self.element.canvas_data()
+            && let Some([width, height]) = canvas.texture_size
+        {
+            let rect = self.frame.content_box;
+            let transform = self.transform
+                .pre_translate(rect.origin().to_vec2())
+                .pre_scale_non_uniform(rect.width() / f64::from(width), rect.height() / f64::from(height));
+            let image: anyrender::Paint = anyrender::Paint::Custom(Arc::new(crate::CanvasTexture {
+                id: canvas.custom_paint_source_id,
+                width,
+                height,
+            }));
+            scene.fill(Fill::NonZero, transform, &image, None,
+                &Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
+            return;
+        }
         if let Some(image) = self.element.raster_image_data() {
             let x = self.frame.content_box.origin().x;
             let y = self.frame.content_box.origin().y;

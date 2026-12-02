@@ -1397,6 +1397,7 @@ impl<'doc> DocumentMutator<'doc> {
                 self.recompute_is_animating = true;
                 let canvas_data = SpecialElementData::Canvas(CanvasData {
                     custom_paint_source_id,
+                    texture_size: None,
                 });
                 node.element_data_mut().unwrap().special_data = canvas_data;
             }

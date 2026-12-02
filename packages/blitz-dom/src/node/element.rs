@@ -957,6 +957,7 @@ impl ImageResourceData {
 #[derive(Debug, Clone)]
 pub struct CanvasData {
     pub custom_paint_source_id: u64,
+    pub texture_size: Option<[u32; 2]>,
 }
 
 impl std::fmt::Debug for SpecialElementData {
