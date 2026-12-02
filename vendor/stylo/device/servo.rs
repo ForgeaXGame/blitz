@@ -192,6 +192,12 @@ impl Device {
         )
     }
 
+    /// Preserve viewport dependencies of element styles retained across device rebuilds.
+    pub fn inherit_viewport_size_usage(&self, previous: &Self) {
+        self.used_viewport_size
+            .store(previous.used_viewport_size(), Ordering::Relaxed);
+    }
+
     /// Like the above, but records that we've used viewport units.
     pub fn au_viewport_size_for_viewport_unit_resolution(
         &self,

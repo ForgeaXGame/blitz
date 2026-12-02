@@ -2365,6 +2365,7 @@ impl BaseDocument {
         let old_device = self.stylist.device();
         let viewport_size_changed = old_device.au_viewport_size() != device.au_viewport_size();
         let styles_use_viewport_units = old_device.used_viewport_size();
+        device.inherit_viewport_size_usage(old_device);
 
         let origins = {
             let guard = &self.guard;
