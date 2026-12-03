@@ -34,7 +34,7 @@ use style::{
         style_structs::Font,
     },
     values::{
-        computed::{CSSPixelLength, Contain, Overflow},
+        computed::{CSSPixelLength, Contain},
         specified::box_::{DisplayInside, DisplayOutside},
         specified::image::ImageRendering,
     },
@@ -324,9 +324,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
         let has_opacity = opacity < 1.0;
 
-        // TODO: account for overflow_x vs overflow_y
-        let overflow_x = styles.get_box().overflow_x;
-        let overflow_y = styles.get_box().overflow_y;
         // `contain: paint` (and stronger values like `strict`/`content`) clips the element's
         // contents to its padding box. Paint containment does not apply to non-atomic inlines
         // or internal table boxes other than table-cell.
@@ -356,8 +353,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 || is_sub_doc
                 || is_text_input
                 || contain_paint
-                || !matches!(overflow_x, Overflow::Visible)
-                || !matches!(overflow_y, Overflow::Visible));
+                || node.clips_overflow());
 
         // Apply padding/border offset to inline root
         let taffy::Layout {
@@ -1039,6 +1035,55 @@ impl ElementCx<'_, '_> {
         }
     }
 
+    fn draw_reparented_child(
+        &self,
+        scene: &mut impl PaintScene,
+        id: NodeId,
+        position: taffy::Point<f32>,
+        parent_transform: Affine,
+        mut clip_rect: Rect,
+    ) {
+        let child = &self.node.tree()[id];
+        let child_transform = parent_transform.pre_translate(Vec2::new(
+            position.x as f64 * self.scale,
+            position.y as f64 * self.scale,
+        ));
+        let viewport_offset = Affine::translate((-self.context.initial_x, -self.context.initial_y));
+        let location = child.final_layout().location;
+        let child_viewport_transform = viewport_offset
+            * child_transform
+            * Affine::translate((location.x as f64 * self.scale, location.y as f64 * self.scale))
+            * child.transform().as_deref().copied().unwrap_or_default();
+        let bounds = child_viewport_transform.transform_rect_bbox(child.paint_bounds(self.scale));
+        let mut pushed = 0;
+        for (ancestor, origin) in child.skipped_overflow_clips(self.node.id) {
+            let Some(styles) = ancestor.primary_styles() else {
+                continue;
+            };
+            let path = create_css_rect(&styles, ancestor.final_layout(), self.scale)
+                .padding_box_path();
+            let transform = parent_transform.pre_translate(Vec2::new(
+                origin.x as f64 * self.scale,
+                origin.y as f64 * self.scale,
+            ));
+            let clip = (viewport_offset * transform).transform_rect_bbox(path.bounding_box());
+            clip_rect = clip_rect.intersect(clip);
+            if clip_rect.intersect(bounds).is_zero_area() {
+                break;
+            }
+            pushed += usize::from(self.layer_manager.maybe_push_layer(
+                scene, true, 1.0, Fill::NonZero, transform, &path, None, None,
+            ));
+        }
+
+        if !clip_rect.intersect(bounds).is_zero_area() {
+            self.render_node(scene, id, child_transform, clip_rect);
+        }
+        for _ in 0..pushed {
+            self.layer_manager.maybe_pop_layer(scene, true);
+        }
+    }
+
     fn draw_children(
         &self,
         scene: &mut impl PaintScene,
@@ -1049,15 +1094,11 @@ impl ElementCx<'_, '_> {
 
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
-                let position = hoisted_child.position(self.node.tree(), self.node.id);
-                let pos = kurbo::Vec2 {
-                    x: position.x as f64 * self.scale,
-                    y: position.y as f64 * self.scale,
-                };
-                self.render_node(
+                self.draw_reparented_child(
                     scene,
                     hoisted_child.node_id,
-                    parent_style_transform.pre_translate(pos),
+                    hoisted_child.position(self.node.tree(), self.node.id),
+                    parent_style_transform,
                     clip_rect,
                 );
             }
@@ -1067,34 +1108,26 @@ impl ElementCx<'_, '_> {
         if let Some(children) = &*self.node.paint_children.borrow() {
             for child_id in children {
                 let child = &self.context.dom.as_ref().tree()[*child_id];
-                let child_transform = if child.taffy_position().is_out_of_flow() {
-                    // Stacking ownership can differ from the layout containing
-                    // block. Paint and hit testing share that coordinate bridge.
-                    let position =
-                        hoisted_child_position(self.node.tree(), self.node.id, *child_id);
-                    parent_style_transform.pre_translate(kurbo::Vec2 {
-                        x: position.x as f64 * self.scale,
-                        y: position.y as f64 * self.scale,
-                    })
+                if child.taffy_position().is_out_of_flow() {
+                    self.draw_reparented_child(
+                        scene, *child_id,
+                        hoisted_child_position(self.node.tree(), self.node.id, *child_id),
+                        parent_style_transform, clip_rect,
+                    );
                 } else {
-                    parent_style_transform
-                };
-                self.render_node(scene, *child_id, child_transform, clip_rect);
+                    self.render_node(scene, *child_id, parent_style_transform, clip_rect);
+                }
             }
         }
 
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
-                let position = hoisted_child.position(self.node.tree(), self.node.id);
-                let pos = kurbo::Vec2 {
-                    x: position.x as f64 * self.scale,
-                    y: position.y as f64 * self.scale,
-                };
-                self.render_node(
+                self.draw_reparented_child(
                     scene,
                     hoisted_child.node_id,
-                    parent_style_transform.pre_translate(pos),
+                    hoisted_child.position(self.node.tree(), self.node.id),
+                    parent_style_transform,
                     clip_rect,
                 );
             }
