@@ -922,11 +922,28 @@ impl BaseDocument {
     }
 
     /// Remove a node from the node tree, clearing any interaction state
-    /// (hover/active/focus/mousedown/selection/drag/scrollbar) that references
-    /// it so that stale NodeIds are never dereferenced after the slot is freed.
+    /// (hover/active/focus/mousedown/selection/drag/scrollbar) and cached layout/
+    /// hoisted/paint child references to it so that stale NodeIds are never
+    /// dereferenced after the slot is freed.
     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
         self.clear_interaction_state_for_removed_node(node_id);
-        self.nodes.remove(node_id)
+        let node = self.nodes.remove(node_id)?;
+        if let Some(cb_id) = node.oof_containing_block.get() {
+            if let Some(cb) = self.nodes.get_mut(cb_id) {
+                cb.hoisted_children.get_mut().retain(|&id| id != node_id);
+            }
+        }
+        if let Some(lp_id) = node.layout_parent.get() {
+            if let Some(lp) = self.nodes.get_mut(lp_id) {
+                if let Some(children) = lp.layout_children.get_mut().as_mut() {
+                    children.retain(|&id| id != node_id);
+                }
+                if let Some(children) = lp.paint_children.get_mut().as_mut() {
+                    children.retain(|&id| id != node_id);
+                }
+            }
+        }
+        Some(node)
     }
 
     /// The nearest element ancestor of `node_id` that is still in the
@@ -3990,6 +4007,113 @@ mod font_face_override_tests {
             resolved_name, ALIAS,
             "registered family should report the CSS-declared name, \
              not the font file's internal `name` table entry",
+        );
+    }
+}
+
+#[cfg(test)]
+mod slotmap_cleanup_tests {
+    use super::*;
+    use crate::qual_name;
+    use blitz_traits::shell::ColorScheme;
+
+    #[test]
+    fn removing_and_dropping_shadow_root_child_rebuilds_host_layout_children() {
+        let mut document = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(320, 200, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+
+        let root_id = document.root_node().id;
+        let (host_id, shadow_id, child_id) = {
+            let mut mutr = document.mutate();
+            let html = mutr.create_element(qual_name!("html", html), vec![]);
+            let body = mutr.create_element(qual_name!("body", html), vec![]);
+            let host = mutr.create_element(qual_name!("div", html), vec![]);
+            mutr.append_children(root_id, &[html]);
+            mutr.append_children(html, &[body]);
+            mutr.append_children(body, &[host]);
+            let shadow = mutr.attach_shadow(host).unwrap();
+            let child = mutr.create_element(qual_name!("div", html), vec![]);
+            mutr.set_style_property(child, "width", "100px");
+            mutr.set_style_property(child, "height", "40px");
+            mutr.append_children(shadow, &[child]);
+            (host, shadow, child)
+        };
+
+        document.resolve(0.0);
+        assert_eq!(
+            document.nodes[host_id].layout_children.borrow().as_deref(),
+            Some(&[child_id][..]),
+        );
+
+        // Detach child from the ShadowRoot, then drop it as GC would.
+        {
+            let mut mutr = document.mutate();
+            mutr.remove_node(child_id);
+            mutr.remove_and_drop_node(child_id);
+        }
+
+        // Next resolve must reconstruct the host's layout children without
+        // panicking on a stale SlotMap key.
+        document.resolve(16.0);
+        assert!(document.nodes[shadow_id].children.is_empty());
+        assert_eq!(
+            document.nodes[host_id].layout_children.borrow().as_deref(),
+            Some(&[][..]),
+        );
+    }
+
+    #[test]
+    fn remove_and_drop_all_children_damages_parent_and_prunes_hoisted_children() {
+        let mut document = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(320, 200, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+
+        let root_id = document.root_node().id;
+        let (html_id, container_id, fixed_id) = {
+            let mut mutr = document.mutate();
+            let html = mutr.create_element(qual_name!("html", html), vec![]);
+            let body = mutr.create_element(qual_name!("body", html), vec![]);
+            let container = mutr.create_element(qual_name!("div", html), vec![]);
+            let fixed = mutr.create_element(qual_name!("div", html), vec![]);
+            mutr.set_style_property(fixed, "position", "fixed");
+            mutr.set_style_property(fixed, "left", "10px");
+            mutr.set_style_property(fixed, "top", "10px");
+            mutr.set_style_property(fixed, "width", "50px");
+            mutr.set_style_property(fixed, "height", "50px");
+            mutr.append_children(root_id, &[html]);
+            mutr.append_children(html, &[body]);
+            mutr.append_children(body, &[container]);
+            mutr.append_children(container, &[fixed]);
+            (html, container, fixed)
+        };
+
+        document.resolve(0.0);
+        assert!(
+            document.nodes[html_id]
+                .hoisted_children
+                .borrow()
+                .contains(&fixed_id),
+        );
+
+        document.mutate().remove_and_drop_all_children(container_id);
+        assert!(
+            !document.nodes[html_id]
+                .hoisted_children
+                .borrow()
+                .contains(&fixed_id),
+            "dropping a hoisted node must immediately prune its containing block's hoisted_children",
+        );
+
+        document.resolve(16.0);
+        assert_eq!(
+            document.nodes[container_id]
+                .layout_children
+                .borrow()
+                .as_deref(),
+            Some(&[][..]),
         );
     }
 }
