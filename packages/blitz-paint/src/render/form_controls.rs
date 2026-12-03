@@ -46,6 +46,10 @@ impl ElementCx<'_, '_> {
         part.draw_border(scene);
     }
 
+    fn control_has_dark_scheme(&self) -> bool {
+        self.context.dom.style_uses_dark_color_scheme(&self.style)
+    }
+
     fn control_accent(&self) -> Color {
         match self.style.clone_accent_color() {
             ColorOrAuto::Auto => Color::from_rgba8(0, 117, 255, 255),
@@ -151,37 +155,51 @@ impl ElementCx<'_, '_> {
         if self.node.local_name() != "input" {
             return;
         }
-        if let Some(rect) = self.node.number_stepper_rect() {
+        if let Some(rect) = self
+            .node
+            .number_stepper_rect()
+            .filter(|_| self.context.dom.number_stepper_visible(self.node))
+        {
             let rect = kurbo::Rect::new(
                 rect.x0 * self.scale,
                 rect.y0 * self.scale,
                 rect.x1 * self.scale,
                 rect.y1 * self.scale,
             );
-            scene.fill(
-                Fill::NonZero,
-                self.transform,
-                Color::from_rgb8(239, 239, 239),
-                None,
-                &rect,
-            );
-            for (direction, y) in [
-                (-1.0, rect.y0 + rect.height() / 4.0),
-                (1.0, rect.y1 - rect.height() / 4.0),
+            let (face, hover, pressed, arrow_color) = if self.control_has_dark_scheme() {
+                (
+                    Color::from_rgb8(59, 59, 59),
+                    Color::from_rgb8(78, 78, 78),
+                    Color::from_rgb8(102, 102, 102),
+                    Color::from_rgb8(224, 224, 224),
+                )
+            } else {
+                (
+                    Color::from_rgb8(239, 239, 239),
+                    Color::from_rgb8(220, 220, 220),
+                    Color::from_rgb8(190, 190, 190),
+                    Color::from_rgb8(128, 128, 128),
+                )
+            };
+            scene.fill(Fill::NonZero, self.transform, face, None, &rect);
+            let feedback = self.context.dom.number_stepper_feedback(self.node.id);
+            let middle = rect.center().y;
+            for (step, part) in [
+                (1, Rect::new(rect.x0, rect.y0, rect.x1, middle)),
+                (-1, Rect::new(rect.x0, middle, rect.x1, rect.y1)),
             ] {
-                let x = rect.center().x;
+                if let Some((_, held)) = feedback.filter(|&(hovered, _)| hovered == step) {
+                    let color = if held { pressed } else { hover };
+                    scene.fill(Fill::NonZero, self.transform, color, None, &part);
+                }
+                let direction = -f64::from(step);
+                let Point { x, y } = part.center();
                 let mut arrow = BezPath::new();
                 arrow.move_to((x - 4.0 * self.scale, y - direction * 1.5 * self.scale));
                 arrow.line_to((x + 4.0 * self.scale, y - direction * 1.5 * self.scale));
                 arrow.line_to((x, y + direction * 2.5 * self.scale));
                 arrow.close_path();
-                scene.fill(
-                    Fill::NonZero,
-                    self.transform,
-                    Color::from_rgb8(128, 128, 128),
-                    None,
-                    &arrow,
-                );
+                scene.fill(Fill::NonZero, self.transform, arrow_color, None, &arrow);
             }
             return;
         }
@@ -331,13 +349,25 @@ impl ElementCx<'_, '_> {
         } else {
             Color::WHITE
         };
+        let dark = self.control_has_dark_scheme();
+        let face = if dark {
+            Color::from_rgb8(59, 59, 59)
+        } else {
+            Color::WHITE
+        };
         let background = frame.inset(-0.2 * self.scale).to_rounded_rect(radius);
-        scene.fill(Fill::NonZero, self.transform, contrast, None, &background);
+        scene.fill(Fill::NonZero, self.transform, face, None, &background);
         if radio || !checked {
             let border = if checked {
                 accent_color
             } else if disabled {
-                Color::from_rgb8(170, 170, 170)
+                if dark {
+                    Color::from_rgb8(103, 103, 103)
+                } else {
+                    Color::from_rgb8(170, 170, 170)
+                }
+            } else if dark {
+                Color::from_rgb8(155, 155, 155)
             } else {
                 Color::from_rgb8(118, 118, 118)
             };
@@ -483,14 +513,24 @@ impl super::BlitzDomPainter<'_, '_> {
                 self.initial_y + rect[1] * self.scale,
             ));
             let bounds = kurbo::Rect::new(0.0, 0.0, rect[2] * self.scale, rect[3] * self.scale);
-            scene.fill(Fill::NonZero, transform, Color::WHITE, None, &bounds);
-            scene.stroke(
-                &Stroke::new(self.scale),
-                transform,
-                Color::from_rgba8(100, 100, 100, 255),
-                None,
-                &bounds,
-            );
+            let dark = node
+                .primary_styles()
+                .is_some_and(|style| self.dom.style_uses_dark_color_scheme(&style));
+            let (face, border, selection) = if dark {
+                (
+                    Color::from_rgb8(45, 45, 45),
+                    Color::from_rgb8(100, 100, 100),
+                    Color::from_rgb8(38, 79, 120),
+                )
+            } else {
+                (
+                    Color::WHITE,
+                    Color::from_rgb8(100, 100, 100),
+                    Color::from_rgb8(180, 213, 255),
+                )
+            };
+            scene.fill(Fill::NonZero, transform, face, None, &bounds);
+            scene.stroke(&Stroke::new(self.scale), transform, border, None, &bounds);
             for (index, (option, layout)) in select.choices.iter().enumerate() {
                 let top = index as f64 * select.row_height() * self.scale;
                 if top + select.row_height() * self.scale > bounds.height() {
@@ -500,7 +540,7 @@ impl super::BlitzDomPainter<'_, '_> {
                     scene.fill(
                         Fill::NonZero,
                         transform,
-                        Color::from_rgba8(180, 213, 255, 255),
+                        selection,
                         None,
                         &kurbo::Rect::new(
                             0.0,
