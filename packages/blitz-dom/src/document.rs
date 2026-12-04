@@ -229,6 +229,7 @@ pub struct BaseDocument {
 
     /// The id of the root node (a Document node)
     pub(crate) root_node_id: NodeId,
+    modal_dialogs: Vec<NodeId>,
 
     // Stylo
     /// The Stylo engine
@@ -477,6 +478,7 @@ impl BaseDocument {
             thread_font_contexts: ThreadLocal::new(),
             layout_ctx: parley::LayoutContext::new(),
 
+            modal_dialogs: Vec::new(),
             hover_node_id: None,
             hover_hit_node_id: None,
             hover_node_is_text: false,
@@ -1708,6 +1710,33 @@ impl BaseDocument {
         }
     }
 
+    /// Modal dialogs paint above the document in activation order.
+    pub fn modal_dialogs(&self) -> &[NodeId] {
+        &self.modal_dialogs
+    }
+
+    pub fn active_modal_dialog(&self) -> Option<NodeId> {
+        self.modal_dialogs.last().copied()
+    }
+
+    pub fn set_dialog_modal(&mut self, id: NodeId, modal: bool) {
+        let registered = self.modal_dialogs.contains(&id);
+        if registered == modal {
+            return;
+        }
+        if modal {
+            self.modal_dialogs.push(id);
+        } else {
+            self.modal_dialogs.retain(|&dialog| dialog != id);
+        }
+        self.snapshot_node_and(id, ElementState::MODAL, |node| {
+            node.element_state_mut().set(ElementState::MODAL, modal);
+            node.set_restyle_hint(RestyleHint::restyle_subtree());
+            node.mark_damaged();
+            node.insert_damage(ALL_DAMAGE);
+        });
+    }
+
     // Takes (x, y) co-ordinates (relative to the )
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
         self.hit_with_scrollbar(x, y).0
@@ -1963,11 +1992,14 @@ impl BaseDocument {
             return false;
         }
         let mut ancestor = Some(node_id);
+        let modal = self.active_modal_dialog();
+        let mut inside_modal = false;
         while let Some(id) = ancestor {
             let parent = &self.nodes[id];
-            if parent.attr(local_name!("inert")).is_some() {
+            if !inside_modal && parent.attr(local_name!("inert")).is_some() {
                 return false;
             }
+            inside_modal |= modal == Some(id);
             if parent.display_style().is_some_and(|display| {
                 display.inside() == style::values::specified::box_::DisplayInside::None
             }) {
@@ -1975,7 +2007,7 @@ impl BaseDocument {
             }
             ancestor = parent.flat_parent();
         }
-        true
+        modal.is_none() || inside_modal
     }
 
     /// A non-DOM host already hit-tests before dispatching its pointer event.
@@ -2108,9 +2140,14 @@ impl BaseDocument {
             return (None, None);
         }
         let mut scrollbar = None;
-        let hit = self
-            .root_element()
-            .hit_inner(x, y, self.viewport().scale_f64(), &mut scrollbar);
+        let scale = self.viewport().scale_f64();
+        let hit = if let Some(id) = self.active_modal_dialog() {
+            let dialog = &self.nodes[id];
+            let origin = dialog.top_layer_origin();
+            dialog.hit_inner(x - origin.x, y - origin.y, scale, &mut scrollbar)
+        } else {
+            self.root_element().hit_inner(x, y, scale, &mut scrollbar)
+        };
         let scrollbar = scrollbar.filter(|scrollbar| {
             let Some(hit) = hit else { return false };
             let target = scrollbar.scrollbar.node_id;

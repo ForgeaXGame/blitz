@@ -1707,6 +1707,22 @@ impl Node {
             })
     }
 
+    /// Parent origin for top-layer paint and hit testing, in document coordinates.
+    pub fn top_layer_origin(&self) -> crate::util::Point<f32> {
+        if self.is_viewport_fixed() {
+            let scroll = self.tree().viewport_scroll();
+            return crate::util::Point { x: scroll.x as f32, y: scroll.y as f32 };
+        }
+        self.containing_block()
+            .map(|id| self.with(id).absolute_position(0.0, 0.0))
+            .unwrap_or(crate::util::Point { x: 0.0, y: 0.0 })
+    }
+
+    pub(crate) fn is_modal_dialog(&self) -> bool {
+        self.element_data()
+            .is_some_and(|element| element.element_state.contains(ElementState::MODAL))
+    }
+
     /// Computes the Document-relative coordinates of the `Node`
     pub fn absolute_position(&self, x: f32, y: f32) -> crate::util::Point<f32> {
         let mut x = x + self.final_layout().location.x - self.scroll_offset().x as f32;

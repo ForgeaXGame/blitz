@@ -242,6 +242,24 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             viewport_clip_rect,
         );
 
+        for &id in self.dom.as_ref().modal_dialogs() {
+            let dialog = &self.dom.as_ref().tree()[id];
+            if let Some(color) = self.dom.as_ref().modal_backdrop_color(id) {
+                let rect = viewport_clip_rect + Vec2::new(self.initial_x, self.initial_y);
+                scene.fill(Fill::NonZero, Affine::IDENTITY, color.as_srgb_color(), None, &rect);
+            }
+            let origin = dialog.top_layer_origin();
+            self.render_element(
+                scene,
+                id,
+                Affine::translate((
+                    self.initial_x + (f64::from(origin.x) - viewport_scroll.x) * self.scale,
+                    self.initial_y + (f64::from(origin.y) - viewport_scroll.y) * self.scale,
+                )),
+                viewport_clip_rect,
+            );
+        }
+
         self.draw_select_popups(scene);
         self.draw_validation_message(scene);
 
