@@ -32,7 +32,7 @@ pub enum AppendTextErr {
 enum SpecialOp {
     LoadImage(NodeId),
     LoadIframe(NodeId),
-    LoadStylesheet(NodeId),
+    LoadLink(NodeId),
     UnloadStylesheet(NodeId),
     LoadCustomPaintSource(NodeId),
     ProcessButtonInput(NodeId),
@@ -435,10 +435,8 @@ impl DocumentMutator<'_> {
             self.load_image(node_id);
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);
-        } else if (tag, attr) == tag_and_attr!("link", "href")
-            || (tag, attr) == tag_and_attr!("link", "rel")
-        {
-            self.load_linked_stylesheet(node_id);
+        } else if *tag == local_name!("link") && matches!(attr.as_ref(), "href" | "rel" | "as") {
+            self.load_link(node_id);
         } else if (tag, attr) == tag_and_attr!("iframe", "src")
             || (tag, attr) == tag_and_attr!("iframe", "srcdoc")
         {
@@ -1042,7 +1040,7 @@ impl<'doc> DocumentMutator<'doc> {
             match op {
                 SpecialOp::LoadImage(node_id) => self.load_image(node_id),
                 SpecialOp::LoadIframe(node_id) => self.load_iframe(node_id),
-                SpecialOp::LoadStylesheet(node_id) => self.load_linked_stylesheet(node_id),
+                SpecialOp::LoadLink(node_id) => self.load_link(node_id),
                 SpecialOp::UnloadStylesheet(node_id) => self.unload_stylesheet(node_id),
                 SpecialOp::LoadCustomPaintSource(node_id) => self.load_custom_paint_src(node_id),
                 SpecialOp::ProcessButtonInput(node_id) => self.process_button_input(node_id),
@@ -1086,7 +1084,7 @@ impl<'doc> DocumentMutator<'doc> {
                     self.style_nodes.insert(node_id);
                 }
                 _ if has_custom_widget => {}
-                "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
+                "link" => self.eager_op_queue.push(SpecialOp::LoadLink(node_id)),
                 "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
                 "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
                 "canvas" => self
@@ -1214,7 +1212,7 @@ impl<'doc> DocumentMutator<'doc> {
         }
     }
 
-    fn load_linked_stylesheet(&mut self, target_id: NodeId) {
+    fn load_link(&mut self, target_id: NodeId) {
         let node = &self.doc.nodes[target_id];
 
         let mut is_in_head = false;
@@ -1233,11 +1231,30 @@ impl<'doc> DocumentMutator<'doc> {
         let (Some(rels), Some(href)) = (rel_attr, href_attr) else {
             return;
         };
-        if !rels.split_ascii_whitespace().any(|rel| rel == "stylesheet") {
+        if href.is_empty() {
+            return;
+        }
+        let url = self.doc.resolve_url(href);
+        if !rels
+            .split_ascii_whitespace()
+            .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+        {
+            let preload = rels
+                .split_ascii_whitespace()
+                .any(|rel| rel.eq_ignore_ascii_case("preload"));
+            let as_image = node
+                .attr(local_name!("as"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("image"));
+            if preload
+                && as_image
+                && !self.doc.image_cache.contains_key(url.as_str())
+                && !self.doc.pending_images.contains_key(url.as_str())
+            {
+                self.request_image(url, Vec::new());
+            }
             return;
         }
 
-        let url = self.doc.resolve_url(href);
         let handler = ResourceHandler::new(
             self.doc.tx.clone(),
             self.doc.id(),
@@ -1315,26 +1332,24 @@ impl<'doc> DocumentMutator<'doc> {
                     return;
                 }
 
-                // Start fetch and track as pending
-                #[cfg(feature = "tracing")]
-                tracing::info!("Fetching image {src_string}");
-                self.doc
-                    .pending_images
-                    .insert(src_string.to_string(), vec![(target_id, ImageType::Image)]);
-
-                self.doc.net_provider.fetch(
-                    self.doc.id(),
-                    self.doc.build_request(src),
-                    ResourceHandler::boxed(
-                        self.doc.tx.clone(),
-                        self.doc.id(),
-                        None, // Don't pass node_id, we'll handle it via pending_images
-                        self.doc.shell_provider.clone(),
-                        ImageHandler::new(ImageType::Image),
-                    ),
-                );
+                self.request_image(src, vec![(target_id, ImageType::Image)]);
             }
         }
+    }
+
+    fn request_image(&mut self, url: url::Url, waiting: Vec<(NodeId, ImageType)>) {
+        self.doc.pending_images.insert(url.to_string(), waiting);
+        self.doc.net_provider.fetch(
+            self.doc.id(),
+            self.doc.build_request(url),
+            ResourceHandler::boxed(
+                self.doc.tx.clone(),
+                self.doc.id(),
+                None,
+                self.doc.shell_provider.clone(),
+                ImageHandler::new(ImageType::Image),
+            ),
+        );
     }
 
     fn load_iframe(&mut self, target_id: NodeId) {
