@@ -512,6 +512,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
                 let filter = convert_filters(&effects.filter.0).map(Arc::new);
                 let backdrop_filter = convert_filters(&effects.backdrop_filter.0).map(Arc::new);
+                let border_box_path = cx.frame.border_box_path();
 
                 // Adjust effect layer clip by filter expansion area
                 //
@@ -526,78 +527,123 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     .map(|f| f.expansion_rect())
                     .unwrap_or(Rect::ZERO);
 
-                let mut effect_layer_clip = cx.frame.border_box_path().bounding_box();
+                let mut effect_layer_clip = border_box_path.bounding_box();
                 effect_layer_clip.x0 += filter_expansion_area.x0;
                 effect_layer_clip.y0 += filter_expansion_area.y0;
                 effect_layer_clip.x1 += filter_expansion_area.x1;
                 effect_layer_clip.y1 += filter_expansion_area.y1;
 
-                // Opacity/Filter layer if box has opacity or a filter.
-                // Clipped to border-box as it needs to include the background and borders.
-                self.layer_manager.maybe_with_layer(
-                    scene,
-                    has_opacity || filter.is_some() || backdrop_filter.is_some(),
-                    opacity,
-                    Fill::NonZero,
-                    cx.transform,
-                    &effect_layer_clip,
-                    filter,
-                    backdrop_filter,
-                    |scene| {
-                        cx.draw_background(scene);
-                        cx.draw_inset_box_shadow(scene);
-                        cx.draw_table_row_backgrounds(scene);
-                        cx.draw_table_borders(scene);
-                        cx.draw_border(scene);
-                        cx.stroke_devtools(scene);
+                let paint_box_chrome = |cx: &mut ElementCx<'_, '_>, scene: &mut _| {
+                    cx.draw_background(scene);
+                    cx.draw_inset_box_shadow(scene);
+                    cx.draw_table_row_backgrounds(scene);
+                    cx.draw_table_borders(scene);
+                    cx.draw_border(scene);
+                    cx.stroke_devtools(scene);
+                };
 
-                        // TODO: allow layers with opacity to be unclipped (overflow: visible)
-                        let clip = if is_text_input || is_image {
-                            &cx.frame.content_box_path()
-                        } else {
-                            &cx.frame.padding_box_path()
-                        };
+                let paint_box_contents = |cx: &mut ElementCx<'_, '_>, scene: &mut _| {
+                    // TODO: allow layers with opacity to be unclipped (overflow: visible)
+                    let clip = if is_text_input || is_image {
+                        &cx.frame.content_box_path()
+                    } else {
+                        &cx.frame.padding_box_path()
+                    };
 
-                        // Clip layer if box requires clipping. Opacity set to 1.0
-                        self.layer_manager.maybe_with_layer(
-                            scene,
-                            should_clip,
-                            1.0, // opacity
-                            Fill::NonZero,
-                            cx.transform,
-                            clip,
-                            None,
-                            None,
-                            |scene| {
-                                // Scroll all content once in element-local coordinates.
-                                // The background and clip retain the unscrolled box.
-                                cx.transform = cx.transform * Affine::translate(Vec2 {
-                                    x: -node.scroll_offset().x * self.scale,
-                                    y: -node.scroll_offset().y * self.scale,
-                                });
-                                cx.draw_image(scene);
-                                #[cfg(feature = "svg")]
-                                cx.draw_svg(scene);
-                                #[cfg(feature = "custom-widget")]
-                                cx.draw_custom_widget(scene);
-                                cx.draw_sub_document(scene);
-                                cx.draw_input(scene);
-                                cx.draw_text_input_text(scene, content_position);
-                                cx.draw_inline_layout(scene, content_position);
-                                cx.draw_marker(scene, content_position);
-                                cx.draw_children(scene, cx.transform, child_clip_rect);
-                            },
-                        );
+                    // Clip layer if box requires clipping. Opacity set to 1.0
+                    self.layer_manager.maybe_with_layer(
+                        scene,
+                        should_clip,
+                        1.0, // opacity
+                        Fill::NonZero,
+                        cx.transform,
+                        clip,
+                        None,
+                        None,
+                        |scene| {
+                            // Scroll all content once in element-local coordinates.
+                            // The background and clip retain the unscrolled box.
+                            cx.transform = cx.transform * Affine::translate(Vec2 {
+                                x: -node.scroll_offset().x * self.scale,
+                                y: -node.scroll_offset().y * self.scale,
+                            });
+                            cx.draw_image(scene);
+                            #[cfg(feature = "svg")]
+                            cx.draw_svg(scene);
+                            #[cfg(feature = "custom-widget")]
+                            cx.draw_custom_widget(scene);
+                            cx.draw_sub_document(scene);
+                            cx.draw_input(scene);
+                            cx.draw_text_input_text(scene, content_position);
+                            cx.draw_inline_layout(scene, content_position);
+                            cx.draw_marker(scene, content_position);
+                            cx.draw_children(scene, cx.transform, child_clip_rect);
+                        },
+                    );
 
-                        // Overlay scrollbars, drawn unscrolled above the
-                        // clipped content.
-                        #[cfg(feature = "scrollbars")]
-                        {
-                            cx.transform = unscrolled_transform;
-                            cx.draw_scrollbars(scene);
-                        }
-                    },
-                );
+                    // Overlay scrollbars, drawn unscrolled above the
+                    // clipped content.
+                    #[cfg(feature = "scrollbars")]
+                    {
+                        cx.transform = unscrolled_transform;
+                        cx.draw_scrollbars(scene);
+                    }
+                };
+
+                if backdrop_filter.is_some() && !has_opacity && filter.is_none() {
+                    // CSS Filter Effects Level 2: `backdrop-filter` is clipped strictly to the
+                    // element's rounded border-box (`border-radius`), and does not clip
+                    // overflowing `overflow: visible` descendants.
+                    self.layer_manager.maybe_with_layer(
+                        scene,
+                        true,
+                        1.0,
+                        Fill::NonZero,
+                        cx.transform,
+                        &border_box_path,
+                        None,
+                        backdrop_filter,
+                        |scene| {
+                            paint_box_chrome(&mut cx, scene);
+                        },
+                    );
+                    paint_box_contents(&mut cx, scene);
+                } else if backdrop_filter.is_some() && filter_expansion_area == Rect::ZERO {
+                    // Combined `backdrop-filter` with `opacity` or non-expanding `filter`: keep
+                    // the rounded `border_box_path` clip so circular/pill elements never bleed a
+                    // rectangular backdrop halo.
+                    self.layer_manager.maybe_with_layer(
+                        scene,
+                        true,
+                        opacity,
+                        Fill::NonZero,
+                        cx.transform,
+                        &border_box_path,
+                        filter,
+                        backdrop_filter,
+                        |scene| {
+                            paint_box_chrome(&mut cx, scene);
+                            paint_box_contents(&mut cx, scene);
+                        },
+                    );
+                } else {
+                    // Opacity/Filter layer if box has opacity or a filter.
+                    // Clipped to border-box (expanded by foreground filter bounds).
+                    self.layer_manager.maybe_with_layer(
+                        scene,
+                        has_opacity || filter.is_some() || backdrop_filter.is_some(),
+                        opacity,
+                        Fill::NonZero,
+                        cx.transform,
+                        &effect_layer_clip,
+                        filter,
+                        backdrop_filter,
+                        |scene| {
+                            paint_box_chrome(&mut cx, scene);
+                            paint_box_contents(&mut cx, scene);
+                        },
+                    );
+                }
 
                 // Apply the CSS `mask` (if any) to the content drawn above
                 cx.transform = unscrolled_transform;
@@ -1362,4 +1408,251 @@ fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBo
     };
 
     CssBox::new(border_box, border, padding, outline_width, border_radii)
+}
+
+#[cfg(test)]
+mod backdrop_clip_tests {
+    use super::*;
+    use anyrender::{Glyph, NormalizedCoord, PaintRef};
+    use blitz_dom::{Attribute, BaseDocument, DocumentConfig, qual_name};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+    use kurbo::{BezPath, PathEl, Rect, Stroke, Vec2};
+    use peniko::{BlendMode, Fill, FontData, StyleRef};
+
+    #[derive(Debug)]
+    enum RecordedOp {
+        PushLayer {
+            alpha: f32,
+            clip: BezPath,
+            has_filter: bool,
+            has_backdrop: bool,
+        },
+        PushClip {
+            _clip: BezPath,
+        },
+        PopLayer,
+        Fill {
+            bounds: Rect,
+        },
+    }
+
+    #[derive(Default)]
+    struct RecordingScene {
+        ops: Vec<RecordedOp>,
+    }
+
+    impl anyrender::RenderContext for RecordingScene {}
+
+    impl PaintScene for RecordingScene {
+        fn reset(&mut self) {
+            self.ops.clear();
+        }
+        fn push_layer(
+            &mut self,
+            _fill: Fill,
+            _blend: impl Into<BlendMode>,
+            alpha: f32,
+            _transform: Affine,
+            clip: &impl Shape,
+            filter: Option<Arc<anyrender::Filter>>,
+            backdrop_filter: Option<Arc<anyrender::Filter>>,
+        ) {
+            self.ops.push(RecordedOp::PushLayer {
+                alpha,
+                clip: clip.into_path(0.1),
+                has_filter: filter.is_some(),
+                has_backdrop: backdrop_filter.is_some(),
+            });
+        }
+        fn push_clip_layer(&mut self, _fill: Fill, _transform: Affine, clip: &impl Shape) {
+            self.ops.push(RecordedOp::PushClip {
+                _clip: clip.into_path(0.1),
+            });
+        }
+        fn pop_layer(&mut self) {
+            self.ops.push(RecordedOp::PopLayer);
+        }
+        fn stroke<'a>(
+            &mut self,
+            _style: &Stroke,
+            _transform: Affine,
+            _paint: impl Into<PaintRef<'a>>,
+            _brush_transform: Option<Affine>,
+            _shape: &impl Shape,
+        ) {
+        }
+        fn fill<'a>(
+            &mut self,
+            _fill: Fill,
+            transform: Affine,
+            _paint: impl Into<PaintRef<'a>>,
+            _brush_transform: Option<Affine>,
+            shape: &impl Shape,
+        ) {
+            let bounds = (transform * shape.into_path(0.1)).bounding_box();
+            self.ops.push(RecordedOp::Fill { bounds });
+        }
+        fn draw_glyphs<'a, 's: 'a>(
+            &'a mut self,
+            _font: &'a FontData,
+            _font_size: f32,
+            _hint: bool,
+            _normalized_coords: &'a [NormalizedCoord],
+            _embolden: Vec2,
+            _style: impl Into<StyleRef<'a>>,
+            _paint: impl Into<PaintRef<'a>>,
+            _brush_alpha: f32,
+            _transform: Affine,
+            _glyph_transform: Option<Affine>,
+            _glyphs: impl Iterator<Item = Glyph> + Clone,
+        ) {
+        }
+        fn draw_box_shadow(
+            &mut self,
+            _transform: Affine,
+            _rect: Rect,
+            _brush: peniko::Color,
+            _radius: f64,
+            _std_dev: f64,
+        ) {
+        }
+    }
+
+    fn paint_styled_box(box_style: &str, child_style: Option<&str>) -> RecordingScene {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Dark)),
+            ..Default::default()
+        });
+        doc.add_user_agent_stylesheet("html, body, div { display: block; }");
+        let root_id = doc.root_node().id;
+        let style_attr = |v: &str| Attribute {
+            name: qual_name!("style"),
+            value: v.to_string(),
+        };
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html"), vec![]);
+        let body = m.create_element(qual_name!("body"), vec![style_attr("margin:0")]);
+        let el = m.create_element(qual_name!("div"), vec![style_attr(box_style)]);
+        if let Some(cs) = child_style {
+            let child = m.create_element(qual_name!("div"), vec![style_attr(cs)]);
+            m.append_children(el, &[child]);
+        }
+        m.append_children(body, &[el]);
+        m.append_children(html, &[body]);
+        m.append_children(root_id, &[html]);
+        drop(m);
+        doc.resolve(0.0);
+
+        let mut scene = RecordingScene::default();
+        crate::paint_scene(&mut scene, &mut doc, 1.0, 400, 300, 0, 0);
+        scene
+    }
+
+    fn path_has_curves(path: &BezPath) -> bool {
+        path.elements()
+            .iter()
+            .any(|el| matches!(el, PathEl::CurveTo(..) | PathEl::QuadTo(..)))
+    }
+
+    #[test]
+    fn circular_backdrop_filter_preserves_rounded_border_box_path() {
+        let scene = paint_styled_box(
+            "width:80px;height:80px;border-radius:50%;background:rgba(40,40,40,0.5);backdrop-filter:blur(8px);",
+            None,
+        );
+        let backdrop_clips: Vec<&BezPath> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                RecordedOp::PushLayer {
+                    has_backdrop: true,
+                    clip,
+                    ..
+                } => Some(clip),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(backdrop_clips.len(), 1, "expected exactly 1 backdrop layer");
+        assert!(
+            path_has_curves(backdrop_clips[0]),
+            "backdrop-filter clip must preserve rounded border-radius curves, got {:?}",
+            backdrop_clips[0]
+        );
+    }
+
+    #[test]
+    fn circular_backdrop_filter_with_opacity_preserves_rounded_border_box_path() {
+        let scene = paint_styled_box(
+            "width:80px;height:80px;border-radius:50%;opacity:0.85;background:rgba(40,40,40,0.5);backdrop-filter:blur(6px);",
+            None,
+        );
+        let backdrop_layer = scene.ops.iter().find_map(|op| match op {
+            RecordedOp::PushLayer {
+                has_backdrop: true,
+                alpha,
+                clip,
+                ..
+            } => Some((*alpha, clip)),
+            _ => None,
+        });
+        let (alpha, clip) = backdrop_layer.expect("expected combined opacity+backdrop layer");
+        assert!((alpha - 0.85).abs() < 1e-3);
+        assert!(
+            path_has_curves(clip),
+            "opacity + backdrop-filter clip must preserve border-radius curves"
+        );
+    }
+
+    #[test]
+    fn backdrop_filter_only_layer_pops_before_overflowing_children() {
+        let scene = paint_styled_box(
+            "width:200px;height:36px;background:rgba(0,0,0,0.8);backdrop-filter:blur(10px);",
+            Some("width:44px;height:44px;background:#ffffff;"),
+        );
+        let push_idx = scene
+            .ops
+            .iter()
+            .position(|op| matches!(op, RecordedOp::PushLayer { has_backdrop: true, .. }))
+            .expect("expected backdrop PushLayer");
+        let pop_idx = scene
+            .ops
+            .iter()
+            .enumerate()
+            .skip(push_idx + 1)
+            .find_map(|(i, op)| matches!(op, RecordedOp::PopLayer).then_some(i))
+            .expect("expected PopLayer for backdrop layer");
+        let child_fill_after_pop = scene.ops[pop_idx + 1..].iter().any(|op| {
+            matches!(op, RecordedOp::Fill { bounds } if (bounds.height() - 44.0).abs() < 1.0)
+        });
+        assert!(
+            child_fill_after_pop,
+            "overflowing child (44px) must be painted after parent backdrop-filter layer pops; ops={:?}",
+            scene.ops
+        );
+    }
+
+    #[test]
+    fn foreground_blur_filter_still_expands_clip_bounds() {
+        let scene = paint_styled_box(
+            "width:80px;height:80px;border-radius:50%;background:#ff0000;filter:blur(10px);",
+            None,
+        );
+        let filter_clip = scene
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                RecordedOp::PushLayer {
+                    has_filter: true,
+                    clip,
+                    ..
+                } => Some(clip.bounding_box()),
+                _ => None,
+            })
+            .expect("expected foreground filter PushLayer");
+        assert!(
+            filter_clip.x0 < 0.0 && filter_clip.y0 < 0.0 && filter_clip.x1 > 80.0 && filter_clip.y1 > 80.0,
+            "foreground blur clip must expand beyond border-box, got {:?}",
+            filter_clip
+        );
+    }
 }
