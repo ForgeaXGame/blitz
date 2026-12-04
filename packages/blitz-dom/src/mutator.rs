@@ -447,6 +447,9 @@ impl DocumentMutator<'_> {
     }
 
     pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
+        if name.local == local_name!("open") && self.doc.nodes[node_id].is_modal_dialog() {
+            self.doc.set_dialog_modal(node_id, false);
+        }
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id);
@@ -1118,6 +1121,9 @@ impl<'doc> DocumentMutator<'doc> {
     fn process_removed_subtree(&mut self, node_id: NodeId) {
         self.doc.focus_navigation_removing(node_id);
         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
+            if doc.nodes[node_id].is_modal_dialog() {
+                doc.set_dialog_modal(node_id, false);
+            }
             doc.nodes[node_id]
                 .flags
                 .set(NodeFlags::IS_IN_DOCUMENT, false);

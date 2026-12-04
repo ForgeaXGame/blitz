@@ -413,6 +413,31 @@ impl crate::document::BaseDocument {
 
         Some(styles.primary().clone())
     }
+
+    /// Resolve the backdrop of a modal after its originating element is styled.
+    pub fn modal_backdrop_color(&self, id: NodeId) -> Option<AbsoluteColor> {
+        let node = self.nodes.get(id)?;
+        let styles = node.primary_styles()?;
+        style::thread_state::enter(ThreadState::LAYOUT);
+        let guard = self.guard.read();
+        let guards = StylesheetGuards {
+            author: &guard,
+            ua_or_user: &guard,
+        };
+        let backdrop = self.stylist.lazily_compute_pseudo_element_style(
+            &guards,
+            node,
+            &PseudoElement::Backdrop,
+            RuleInclusion::All,
+            &styles,
+            true,
+            None,
+        );
+        style::thread_state::exit(ThreadState::LAYOUT);
+        backdrop
+            .filter(|styles| !styles.clone_display().is_none())
+            .map(|styles| styles.clone_background_color().resolve_to_absolute(&styles.clone_color()))
+    }
 }
 
 /// A handle to a node that Servo's style traits are implemented against
@@ -681,7 +706,7 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::Default => false,
 
             NonTSPseudoClass::InRange => false,
-            NonTSPseudoClass::Modal => false,
+            NonTSPseudoClass::Modal => self.is_modal_dialog(),
             NonTSPseudoClass::Open => false,
             NonTSPseudoClass::Optional => false,
             NonTSPseudoClass::OutOfRange => false,
