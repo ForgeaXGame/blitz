@@ -2383,22 +2383,27 @@ impl BaseDocument {
     }
 
     pub fn is_animating(&self) -> bool {
+        self.has_active_animations || self.clock_drives_paint()
+    }
+
+    pub(crate) fn clock_drives_paint(&self) -> bool {
+        self.has_canvas
+            || self.subdoc_is_animating
+            || self.scroll_animation != ScrollAnimationState::None
+            || self.scrollbars_animating()
+            || self.has_animating_widgets()
+    }
+
+    fn has_animating_widgets(&self) -> bool {
         #[cfg(feature = "custom-widget")]
-        let custom_widget_is_animating = self.custom_widget_nodes.iter().any(|&node_id| {
+        return self.custom_widget_nodes.iter().any(|&node_id| {
             self.nodes[node_id]
                 .element_data()
                 .and_then(|el| el.custom_widget_data())
                 .is_some_and(|data| data.widget.requires_redraw())
         });
         #[cfg(not(feature = "custom-widget"))]
-        let custom_widget_is_animating = false;
-
-        self.has_canvas
-            | self.has_active_animations
-            | self.subdoc_is_animating
-            | custom_widget_is_animating
-            | (self.scroll_animation != ScrollAnimationState::None)
-            | self.scrollbars_animating()
+        false
     }
 
     /// Record pending [`DeviceChanges`] and request a redraw so that they are
