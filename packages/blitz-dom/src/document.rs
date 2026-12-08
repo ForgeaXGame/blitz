@@ -212,6 +212,56 @@ pub struct BaseDocument {
     /// every node is treated as damaged on every `resolve`, so the same damage
     /// pipeline reconstructs and relays out the whole tree.
     pub(crate) incremental_layout: bool,
+    /// Whether at least one full Taffy layout pass has completed since creation
+    /// or the last device/viewport change.
+    pub(crate) initial_layout_done: bool,
+    /// Monotonic generation bumped each time `resolve_with_repaint` propagates damage.
+    pub(crate) paint_generation: u64,
+    /// Monotonic generation bumped only when `resolve_layout` (Taffy) actually changes boxes.
+    pub(crate) layout_generation: u64,
+    /// Monotonic per-node geometry version generator for incremental `paint_bounds` and
+    /// `HoistedPaintChild::position` invalidation without full-tree rebuilds.
+    pub(crate) geometry_version_gen: u64,
+    /// Per-phase microsecond breakdown of the last `resolve_with_repaint` call:
+    /// `[style, damage, construct, deferred, layout, transform, paint_tree]`.
+    pub(crate) last_resolve_phases_us: [u32; 7],
+    /// Per-subphase microsecond breakdown + element counters of the last `resolve_stylist` call:
+    /// `[shadow_us, flush_rel_us, traverse_us, anim_gc_us, visited_elems, damaged_elems]`.
+    pub(crate) last_stylo_phases_us: [u32; 6],
+    /// Tracked shadow root nodes to avoid O(N_dom) slab scans in `rebuild_shadow_styles`
+    /// and `style_depends_on_state`.
+    pub(crate) shadow_root_nodes: Vec<NodeId>,
+    /// Tracked elements with non-zero scroll offsets to avoid O(N_dom) slab scans in
+    /// `clamp_scroll_offsets_after_layout`.
+    pub(crate) scrolled_nodes: Vec<NodeId>,
+    /// Persistent Stylo `SelectorCaches` (`nth_index`, `:has()` results, and `:has()` subtree
+    /// bloom filters) reused across sequential incremental style traversals so `:has()` filters
+    /// on root containers (`html`, `#ui`) are not rebuilt from scratch on every frame.
+    pub(crate) persistent_selector_caches: selectors::context::SelectorCaches,
+    pub(crate) selector_caches_nth_dirty: bool,
+    pub(crate) selector_caches_rel_match_dirty: bool,
+    pub(crate) selector_caches_rel_filter_dirty: bool,
+    /// Document-wide refcounts for the small subset of tokens referenced inside positive
+    /// `:has(...)` rules, kept in sync with `self.stylist.live_has_tokens()` for O(1) fast-reject.
+    pub(crate) live_has_class_counts: style::selector_map::PrecomputedHashMap<style::Atom, u32>,
+    pub(crate) live_has_id_counts: style::selector_map::PrecomputedHashMap<style::Atom, u32>,
+    pub(crate) live_has_local_name_counts:
+        style::selector_map::PrecomputedHashMap<style::LocalName, u32>,
+    pub(crate) live_has_attr_counts:
+        style::selector_map::PrecomputedHashMap<style::LocalName, u32>,
+    pub(crate) live_has_non_empty_class_counts:
+        style::selector_map::PrecomputedHashMap<style::Atom, u32>,
+    pub(crate) prev_resolve_has_classes: style::selector_map::PrecomputedHashSet<style::Atom>,
+    pub(crate) prev_resolve_has_ids: style::selector_map::PrecomputedHashSet<style::Atom>,
+    pub(crate) prev_resolve_has_local_names:
+        style::selector_map::PrecomputedHashSet<style::LocalName>,
+    pub(crate) prev_resolve_has_attrs:
+        style::selector_map::PrecomputedHashSet<style::LocalName>,
+    pub(crate) prev_resolve_has_non_empty_classes:
+        style::selector_map::PrecomputedHashSet<style::Atom>,
+    pub(crate) live_has_tokens_need_rebuild: bool,
+    pub(crate) shadow_styles_dirty: bool,
+    pub(crate) stylist_dirty: bool,
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
@@ -467,6 +517,31 @@ impl BaseDocument {
             pending_device_changes: DeviceChanges::empty(),
             style_threading: config.style_threading,
             incremental_layout: config.incremental.unwrap_or(true),
+            initial_layout_done: false,
+            paint_generation: 1,
+            layout_generation: 1,
+            geometry_version_gen: 1,
+            last_resolve_phases_us: [0; 7],
+            last_stylo_phases_us: [0; 6],
+            shadow_root_nodes: Vec::new(),
+            scrolled_nodes: Vec::new(),
+            persistent_selector_caches: selectors::context::SelectorCaches::default(),
+            selector_caches_nth_dirty: true,
+            selector_caches_rel_match_dirty: true,
+            selector_caches_rel_filter_dirty: true,
+            live_has_class_counts: style::selector_map::PrecomputedHashMap::default(),
+            live_has_id_counts: style::selector_map::PrecomputedHashMap::default(),
+            live_has_local_name_counts: style::selector_map::PrecomputedHashMap::default(),
+            live_has_attr_counts: style::selector_map::PrecomputedHashMap::default(),
+            live_has_non_empty_class_counts: style::selector_map::PrecomputedHashMap::default(),
+            prev_resolve_has_classes: style::selector_map::PrecomputedHashSet::default(),
+            prev_resolve_has_ids: style::selector_map::PrecomputedHashSet::default(),
+            prev_resolve_has_local_names: style::selector_map::PrecomputedHashSet::default(),
+            prev_resolve_has_attrs: style::selector_map::PrecomputedHashSet::default(),
+            prev_resolve_has_non_empty_classes: style::selector_map::PrecomputedHashSet::default(),
+            live_has_tokens_need_rebuild: true,
+            shadow_styles_dirty: false,
+            stylist_dirty: true,
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
@@ -1048,6 +1123,12 @@ impl BaseDocument {
     ) -> Option<Node> {
         let mut node = self.remove_node_from_tree(node_id);
         if let Some(node) = &mut node {
+            if node.shadow_host_id().is_some() {
+                self.shadow_root_nodes.retain(|&id| id != node_id);
+            }
+            if !self.scrolled_nodes.is_empty() {
+                self.scrolled_nodes.retain(|&id| id != node_id);
+            }
             on_drop(node_id);
             if let Some(before) = node.before() {
                 self.drop_node_ignoring_parent_with(before, on_drop);
@@ -1305,6 +1386,7 @@ impl BaseDocument {
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
         let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
         self.stylesheet_generation += 1;
+        self.stylist_dirty = true;
 
         if let Some(old) = old {
             if self.nodes[node_id].containing_shadow_id().is_none() {
@@ -1572,17 +1654,31 @@ impl BaseDocument {
     /// an attribute mutation, so that the next style traversal can diff selector matches
     /// then-vs-now and invalidate the affected elements.
     pub fn snapshot_node(&mut self, node_id: NodeId) {
-        self.snapshot_node_impl(node_id, true)
+        self.snapshot_node_impl(node_id, true, None)
+    }
+
+    /// Snapshot the node ahead of mutating a specific attribute `attr_name`.
+    /// Unlike [`Self::snapshot_node`], only the mutated attribute is recorded in
+    /// `changed_attrs` / `class_changed` / `id_changed`, avoiding redundant scans of
+    /// unrelated attribute selectors (e.g. hundreds of `[data-*]` rules when only `class`
+    /// changes) and ensuring newly added attributes are included in `changed_attrs`.
+    pub fn snapshot_node_for_attr(&mut self, node_id: NodeId, attr_name: &markup5ever::LocalName) {
+        self.snapshot_node_impl(node_id, true, Some(attr_name))
     }
 
     /// Snapshot only the node's pre-change [`ElementState`] ahead of a state change
     /// (hover/focus/active/etc). Cheaper than [`Self::snapshot_node`] as it does not
     /// copy attributes or trigger attribute/class/id invalidation work.
     pub fn snapshot_node_state_only(&mut self, node_id: NodeId) {
-        self.snapshot_node_impl(node_id, false)
+        self.snapshot_node_impl(node_id, false, None)
     }
 
-    fn snapshot_node_impl(&mut self, node_id: NodeId, capture_attrs: bool) {
+    fn snapshot_node_impl(
+        &mut self,
+        node_id: NodeId,
+        capture_attrs: bool,
+        specific_attr: Option<&markup5ever::LocalName>,
+    ) {
         let node = &mut self.nodes[node_id];
 
         // Do not snapshot nodes that have never been styled. A snapshot records an element's
@@ -1610,9 +1706,9 @@ impl BaseDocument {
                 .get_mut(&opaque_node_id)
                 .is_none_or(|snapshot| snapshot.attrs.is_none());
 
-        let (attrs, changed_attrs) = if needs_attrs {
+        let attrs = if needs_attrs {
             let node = &self.nodes[node_id];
-            let attrs: Option<Vec<_>> = node.attrs().map(|attrs| {
+            node.attrs().map(|attrs| {
                 attrs
                     .iter()
                     .map(|attr| {
@@ -1638,39 +1734,79 @@ impl BaseDocument {
 
                         (ident, value)
                     })
-                    .collect()
-            });
-
-            let changed_attrs: Vec<_> = attrs
-                .as_ref()
-                .map(|attrs| attrs.iter().map(|attr| attr.0.name.clone()).collect())
-                .unwrap_or_default();
-
-            (attrs, changed_attrs)
+                    .collect::<Vec<_>>()
+            })
         } else {
-            (None, Vec::new())
+            None
+        };
+
+        let (mark_class, mark_id, mark_other, specific_other) = if !capture_attrs {
+            (false, false, false, None)
+        } else if let Some(attr_name) = specific_attr {
+            if *attr_name == local_name!("class") {
+                (true, false, false, None)
+            } else if *attr_name == local_name!("id") {
+                (false, true, false, None)
+            } else {
+                (false, false, true, Some(GenericAtomIdent(attr_name.clone())))
+            }
+        } else {
+            (true, true, true, None)
         };
 
         if let Some(snapshot) = self.snapshots.get_mut(&opaque_node_id) {
             // The existing snapshot's state is preserved: it records the state before
             // the *first* change since the last style flush.
             if needs_attrs {
+                if specific_attr.is_none() {
+                    if let Some(ref captured) = attrs {
+                        for (ident, _) in captured {
+                            if !snapshot.changed_attrs.iter().any(|a| a == &ident.name) {
+                                snapshot.changed_attrs.push(ident.name.clone());
+                            }
+                        }
+                    }
+                }
                 snapshot.attrs = attrs;
-                snapshot.changed_attrs = changed_attrs;
-                snapshot.class_changed = true;
-                snapshot.id_changed = true;
-                snapshot.other_attributes_changed = true;
+            }
+            if capture_attrs {
+                snapshot.class_changed |= mark_class;
+                snapshot.id_changed |= mark_id;
+                snapshot.other_attributes_changed |= mark_other;
+                if let Some(other_name) = specific_other {
+                    if !snapshot.changed_attrs.iter().any(|a| a == &other_name) {
+                        snapshot.changed_attrs.push(other_name);
+                    }
+                } else if specific_attr.is_none() && !needs_attrs {
+                    if let Some(ref captured) = snapshot.attrs {
+                        for (ident, _) in captured {
+                            if !snapshot.changed_attrs.iter().any(|a| a == &ident.name) {
+                                snapshot.changed_attrs.push(ident.name.clone());
+                            }
+                        }
+                    }
+                }
             }
         } else {
+            let changed_attrs = if let Some(other_name) = specific_other {
+                vec![other_name]
+            } else if capture_attrs && specific_attr.is_none() {
+                attrs
+                    .as_ref()
+                    .map(|attrs| attrs.iter().map(|attr| attr.0.name.clone()).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             self.snapshots.insert(
                 opaque_node_id,
                 ServoElementSnapshot {
                     state: Some(*self.nodes[node_id].element_state()),
                     attrs,
                     changed_attrs,
-                    class_changed: needs_attrs,
-                    id_changed: needs_attrs,
-                    other_attributes_changed: needs_attrs,
+                    class_changed: mark_class,
+                    id_changed: mark_id,
+                    other_attributes_changed: mark_other,
                 },
             );
         }
@@ -1681,11 +1817,44 @@ impl BaseDocument {
     pub fn style_depends_on_state(&self, state: ElementState) -> bool {
         self.stylist.iter_origins().any(|(data, _)| {
             data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
-        }) || self.nodes.iter().any(|(_, node)| {
-            node.shadow_cascade().is_some_and(|data| {
-                data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
-            })
+        }) || self.shadow_root_nodes.iter().any(|&id| {
+            self.nodes
+                .get(id)
+                .and_then(|node| node.shadow_cascade())
+                .is_some_and(|data| {
+                    data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
+                })
         })
+    }
+
+    /// Returns whether any flushed stylesheet (or shadow cascade) may match an attribute
+    /// selector referencing `local`. Returns `true` conservatively while stylesheets or
+    /// shadow cascades are pending flush.
+    pub(crate) fn style_depends_on_attr(&self, local: &markup5ever::LocalName) -> bool {
+        if !self.initial_layout_done || self.stylist_dirty || self.shadow_styles_dirty {
+            return true;
+        }
+        let key = style::values::GenericAtomIdent(local.clone());
+        let check = |data: &style::stylist::CascadeData| {
+            data.might_have_attribute_dependency(&key)
+                || data.might_have_nth_of_attribute_dependency(&key)
+                || !matches!(
+                    data.might_have_attribute_dependency_in_container(&key),
+                    style::stylesheets::container_rule::ContainerAttributeDependencyKind::None
+                )
+                || data
+                    .relative_selector_invalidation_map()
+                    .other_attribute_affecting_selectors
+                    .get(&key)
+                    .is_some()
+        };
+        self.stylist.iter_origins().any(|(data, _)| check(data))
+            || self.shadow_root_nodes.iter().any(|&id| {
+                self.nodes
+                    .get(id)
+                    .and_then(|node| node.shadow_cascade())
+                    .is_some_and(check)
+            })
     }
 
     /// Apply a state change (hover/focus/active/etc affecting the given [`ElementState`]
@@ -2350,6 +2519,108 @@ impl BaseDocument {
     /// mutations or restyles) are reconstructed and have their layout caches
     /// cleared; in non-incremental mode every node is marked damaged at the
     /// start of each `resolve`, so everything is rebuilt each frame.
+    pub fn layout_generation(&self) -> u64 {
+        self.layout_generation
+    }
+
+    pub fn last_resolve_phases_us(&self) -> [u32; 7] {
+        self.last_resolve_phases_us
+    }
+
+    pub fn last_stylo_phases_us(&self) -> [u32; 6] {
+        self.last_stylo_phases_us
+    }
+
+    pub fn is_vertical_writing_mode(&self, node_id: NodeId) -> bool {
+        self.nodes.get(node_id).is_some_and(|node| {
+            node.primary_styles()
+                .is_some_and(|style| style.writing_mode.is_vertical())
+        })
+    }
+
+    /// Fast struct-field lookup for `border-top-left-radius` (horizontal component in CSS px),
+    /// avoiding Stylo CSSOM property-name parsing and string serialization on hot geometry queries.
+    pub fn resolved_border_top_left_radius_px(&self, node_id: NodeId, box_width_css: f32) -> f64 {
+        let Some(node) = self.nodes.get(node_id) else {
+            return 0.0;
+        };
+        let Some(style) = node.primary_styles() else {
+            return 0.0;
+        };
+        let px = style
+            .get_border()
+            .border_top_left_radius
+            .0
+            .width
+            .0
+            .resolve(style::values::computed::CSSPixelLength::new(
+                box_width_css.max(0.0),
+            ))
+            .px();
+        if px.is_finite() && px >= 0.0 {
+            f64::from(px)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn bump_paint_version_ancestors(&mut self, mut node_id: NodeId) {
+        self.paint_generation = self.paint_generation.wrapping_add(1).max(1);
+        let paint_gen = self.paint_generation;
+        let mut steps = 0usize;
+        while steps < 512 {
+            steps += 1;
+            let Some(node) = self.nodes.get_mut(node_id) else {
+                break;
+            };
+            node.paint_version = paint_gen;
+            let next = node.parent.or_else(|| node.shadow_host_id());
+            let Some(parent_id) = next else {
+                break;
+            };
+            node_id = parent_id;
+        }
+    }
+
+    /// Stamps `geometry_version` along all DOM/layout/containing-block ancestor chains of
+    /// `node_id` so `Node::paint_bounds` and `HoistedPaintChild::position` only recompute on
+    /// ancestors whose geometry actually changed.
+    pub(crate) fn bump_geometry_version_ancestors(&mut self, node_id: NodeId) {
+        self.geometry_version_gen = self.geometry_version_gen.wrapping_add(1).max(1);
+        let geom_gen = self.geometry_version_gen;
+        let mut stack: smallvec::SmallVec<[NodeId; 8]> = smallvec::smallvec![node_id];
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            if steps >= 512 {
+                break;
+            }
+            steps += 1;
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            if node.geometry_version == geom_gen {
+                continue;
+            }
+            node.geometry_version = geom_gen;
+            let dom_parent = node.parent.or_else(|| node.shadow_host_id());
+            let layout_parent = node.layout_parent.get();
+            let oof_cb = node.oof_containing_block.get();
+            if let Some(p) = dom_parent {
+                stack.push(p);
+            }
+            if let Some(lp) = layout_parent {
+                if Some(lp) != dom_parent {
+                    stack.push(lp);
+                }
+            }
+            if let Some(cb) = oof_cb {
+                if Some(cb) != dom_parent && Some(cb) != layout_parent {
+                    stack.push(cb);
+                }
+            }
+        }
+    }
+
     pub fn incremental_layout(&self) -> bool {
         self.incremental_layout
     }
@@ -2423,6 +2694,7 @@ impl BaseDocument {
         if changes.is_empty() {
             return;
         }
+        self.initial_layout_done = false;
 
         self.set_stylist_device(make_device(
             &self.viewport,
@@ -3106,11 +3378,20 @@ impl BaseDocument {
 
         let viewport = node.text_input_viewport_size();
 
+        let mut non_zero = false;
         if let Some(text_input) = node
             .element_data_mut()
             .and_then(|el| el.text_input_data_mut())
         {
             text_input.clamp_scroll_offset(viewport.width, viewport.height);
+            non_zero = text_input.scroll_offset != 0.0;
+        }
+        if non_zero {
+            if !self.scrolled_nodes.contains(&node_id) {
+                self.scrolled_nodes.push(node_id);
+            }
+        } else if !self.scrolled_nodes.is_empty() {
+            self.scrolled_nodes.retain(|&id| id != node_id);
         }
     }
 

@@ -19,6 +19,134 @@ use anyrender::{PaintScene, Scene};
 use blitz_dom::{BaseDocument, NodeId, util::Color};
 use render::BlitzDomPainter;
 
+/// Cache key identifying a single element subtree's paint inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SubtreeCacheKey {
+    pub node_id: u64,
+    pub paint_version: u64,
+    pub layout_bits: [u32; 4],
+    pub scroll_bits: [u64; 2],
+    pub transform_bits: [u64; 6],
+    pub clip_bits: [u64; 4],
+    /// Screen-space bounding box of this subtree (`[x0, y0, x1, y1]` bits), enabling
+    /// translation-shifted replay when strictly inside both recorded and current clip rects.
+    pub bounds_bits: [u64; 4],
+}
+
+/// Optional retained-subtree hook implemented by display-list recorders to skip
+/// re-walking unchanged DOM subtrees during `paint_scene_with_cache`.
+pub trait SubtreeCacheHook {
+    fn subtree_cache_enabled(&self) -> bool {
+        false
+    }
+    fn try_replay_subtree(&mut self, _key: &SubtreeCacheKey) -> bool {
+        false
+    }
+    fn begin_subtree(&mut self) -> usize {
+        0
+    }
+    fn end_subtree(&mut self, _checkpoint: usize, _key: SubtreeCacheKey) {}
+    fn enter_sub_document(&mut self) {}
+    fn exit_sub_document(&mut self) {}
+}
+
+struct NoopCacheScene<'a, S: PaintScene>(&'a mut S);
+
+impl<S: PaintScene> SubtreeCacheHook for NoopCacheScene<'_, S> {}
+
+impl<S: PaintScene> anyrender::RenderContext for NoopCacheScene<'_, S> {}
+
+impl<S: PaintScene> PaintScene for NoopCacheScene<'_, S> {
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+    fn push_layer(
+        &mut self,
+        fill: peniko::Fill,
+        blend: impl Into<peniko::BlendMode>,
+        alpha: f32,
+        transform: kurbo::Affine,
+        clip: &impl kurbo::Shape,
+        filter: Option<std::sync::Arc<anyrender::Filter>>,
+        backdrop_filter: Option<std::sync::Arc<anyrender::Filter>>,
+    ) {
+        self.0
+            .push_layer(fill, blend, alpha, transform, clip, filter, backdrop_filter);
+    }
+    fn push_clip_layer(
+        &mut self,
+        fill: peniko::Fill,
+        transform: kurbo::Affine,
+        clip: &impl kurbo::Shape,
+    ) {
+        self.0.push_clip_layer(fill, transform, clip);
+    }
+    fn pop_layer(&mut self) {
+        self.0.pop_layer();
+    }
+    fn stroke<'a>(
+        &mut self,
+        style: &kurbo::Stroke,
+        transform: kurbo::Affine,
+        paint: impl Into<anyrender::PaintRef<'a>>,
+        brush_transform: Option<kurbo::Affine>,
+        shape: &impl kurbo::Shape,
+    ) {
+        self.0
+            .stroke(style, transform, paint, brush_transform, shape);
+    }
+    fn fill<'a>(
+        &mut self,
+        fill: peniko::Fill,
+        transform: kurbo::Affine,
+        paint: impl Into<anyrender::PaintRef<'a>>,
+        brush_transform: Option<kurbo::Affine>,
+        shape: &impl kurbo::Shape,
+    ) {
+        self.0
+            .fill(fill, transform, paint, brush_transform, shape);
+    }
+    fn draw_glyphs<'a, 's: 'a>(
+        &'a mut self,
+        font: &'a peniko::FontData,
+        font_size: f32,
+        hint: bool,
+        normalized_coords: &'a [anyrender::NormalizedCoord],
+        embolden: kurbo::Vec2,
+        style: impl Into<peniko::StyleRef<'a>>,
+        paint: impl Into<anyrender::PaintRef<'a>>,
+        brush_alpha: f32,
+        transform: kurbo::Affine,
+        glyph_transform: Option<kurbo::Affine>,
+        glyphs: impl Iterator<Item = anyrender::Glyph> + Clone,
+    ) {
+        self.0.draw_glyphs(
+            font,
+            font_size,
+            hint,
+            normalized_coords,
+            embolden,
+            style,
+            paint,
+            brush_alpha,
+            transform,
+            glyph_transform,
+            glyphs,
+        );
+    }
+    fn draw_box_shadow(
+        &mut self,
+        transform: kurbo::Affine,
+        rect: kurbo::Rect,
+        color: peniko::Color,
+        radius: f64,
+        std_dev: f64,
+    ) {
+        self.0
+            .draw_box_shadow(transform, rect, color, radius, std_dev);
+    }
+}
+
 /// A renderer-owned texture in a canvas content box.
 #[derive(Clone, Copy)]
 pub struct CanvasTexture {
@@ -75,14 +203,36 @@ pub fn paint_scene(
         y_offset as f64,
         &custom_widget_scenes,
     );
-    generator.paint_scene(scene);
+    let mut wrapped = NoopCacheScene(scene);
+    generator.paint_scene(&mut wrapped);
+}
 
-    // println!(
-    //     "Rendered using {} clips (depth: {}) (wanted: {})",
-    //     CLIPS_USED.load(atomic::Ordering::SeqCst),
-    //     CLIP_DEPTH_USED.load(atomic::Ordering::SeqCst),
-    //     CLIPS_WANTED.load(atomic::Ordering::SeqCst)
-    // );
+/// Paint a [`blitz_dom::BaseDocument`] into a `PaintScene` that implements
+/// [`SubtreeCacheHook`] to skip re-walking unchanged DOM subtrees.
+pub fn paint_scene_with_cache(
+    scene: &mut (impl PaintScene + SubtreeCacheHook),
+    doc: &mut BaseDocument,
+    scale: f64,
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+) {
+    #[allow(unused_mut)]
+    let mut custom_widget_scenes: CustomWidgetSceneMap = HashMap::new();
+    #[cfg(feature = "custom-widget")]
+    build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene, scale);
+
+    let generator = BlitzDomPainter::new(
+        doc,
+        scale,
+        width,
+        height,
+        x_offset as f64,
+        y_offset as f64,
+        &custom_widget_scenes,
+    );
+    generator.paint_scene(scene);
 }
 
 #[cfg(feature = "custom-widget")]

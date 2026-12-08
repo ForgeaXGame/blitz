@@ -172,7 +172,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     ///
     /// This assumes styles are resolved and layout is complete.
     /// Make sure you do those before trying to render
-    pub fn paint_scene(&self, scene: &mut impl PaintScene) {
+    pub fn paint_scene(&self, scene: &mut (impl PaintScene + crate::SubtreeCacheHook)) {
         if self.dom.has_pending_critical_resources() {
             return;
         }
@@ -307,7 +307,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// to traverse back to the parent for its styles, or needing to pass down styles
     fn render_element(
         &self,
-        scene: &mut impl PaintScene,
+        scene: &mut (impl PaintScene + crate::SubtreeCacheHook),
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
@@ -318,6 +318,84 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if matches!(node.taffy_display(), taffy::Display::None) {
             return;
         }
+
+        let is_root_element = self.root_element_id == Some(node_id);
+        let cache_entry = if !is_root_element
+            && !node.is_anonymous()
+            && scene.subtree_cache_enabled()
+            && !node.element_data().is_some_and(|e| {
+                e.sub_doc_data().is_some()
+                    || e.text_input_data().is_some()
+                    || e.canvas_data().is_some_and(|c| c.texture_size.is_some())
+            })
+        {
+            let layout = node.final_layout();
+            let scroll = node.scroll_offset();
+            let coeffs = parent_style_transform.as_coeffs();
+            let box_position =
+                Vec2::new(layout.location.x as f64, layout.location.y as f64) * self.scale;
+            let node_transform = parent_style_transform
+                * Affine::translate(box_position)
+                * node.transform().as_deref().copied().unwrap_or_default();
+            let screen_transform = Affine::translate(Vec2 {
+                x: -self.initial_x,
+                y: -self.initial_y,
+            }) * node_transform;
+            let screen_bbox = screen_transform.transform_rect_bbox(node.paint_bounds(self.scale));
+            let key = crate::SubtreeCacheKey {
+                node_id: node_id.as_u64(),
+                paint_version: node.paint_version,
+                layout_bits: [
+                    layout.location.x.to_bits(),
+                    layout.location.y.to_bits(),
+                    layout.size.width.to_bits(),
+                    layout.size.height.to_bits(),
+                ],
+                scroll_bits: [scroll.x.to_bits(), scroll.y.to_bits()],
+                transform_bits: [
+                    coeffs[0].to_bits(),
+                    coeffs[1].to_bits(),
+                    coeffs[2].to_bits(),
+                    coeffs[3].to_bits(),
+                    coeffs[4].to_bits(),
+                    coeffs[5].to_bits(),
+                ],
+                clip_bits: [
+                    clip_rect.x0.to_bits(),
+                    clip_rect.y0.to_bits(),
+                    clip_rect.x1.to_bits(),
+                    clip_rect.y1.to_bits(),
+                ],
+                bounds_bits: [
+                    screen_bbox.x0.to_bits(),
+                    screen_bbox.y0.to_bits(),
+                    screen_bbox.x1.to_bits(),
+                    screen_bbox.y1.to_bits(),
+                ],
+            };
+            if scene.try_replay_subtree(&key) {
+                return;
+            }
+            Some((key, scene.begin_subtree()))
+        } else {
+            None
+        };
+
+        self.render_element_inner(scene, node_id, parent_style_transform, clip_rect);
+
+        if let Some((key, checkpoint)) = cache_entry {
+            scene.end_subtree(checkpoint, key);
+        }
+    }
+
+    fn render_element_inner(
+        &self,
+        scene: &mut (impl PaintScene + crate::SubtreeCacheHook),
+        node_id: NodeId,
+        parent_style_transform: Affine,
+        clip_rect: Rect,
+    ) {
+        let node = &self.dom.as_ref().tree()[node_id];
 
         // Only draw elements with a style
         let Some(styles) = node.primary_styles() else {
@@ -661,7 +739,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
     fn render_node(
         &self,
-        scene: &mut impl PaintScene,
+        scene: &mut (impl PaintScene + crate::SubtreeCacheHook),
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
@@ -1101,7 +1179,7 @@ impl ElementCx<'_, '_> {
 
     fn draw_reparented_child(
         &self,
-        scene: &mut impl PaintScene,
+        scene: &mut (impl PaintScene + crate::SubtreeCacheHook),
         id: NodeId,
         position: taffy::Point<f32>,
         parent_transform: Affine,
@@ -1150,7 +1228,7 @@ impl ElementCx<'_, '_> {
 
     fn draw_children(
         &self,
-        scene: &mut impl PaintScene,
+        scene: &mut (impl PaintScene + crate::SubtreeCacheHook),
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
@@ -1320,7 +1398,7 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_sub_document(&self, scene: &mut impl PaintScene) {
+    fn draw_sub_document(&self, scene: &mut (impl PaintScene + crate::SubtreeCacheHook)) {
         if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
             let scale = self.scale;
             let width = self.frame.content_box.width() as u32;
@@ -1341,7 +1419,9 @@ impl ElementCx<'_, '_> {
                 initial_y,
                 self.custom_widget_scenes,
             );
+            scene.enter_sub_document();
             painter.paint_scene(scene);
+            scene.exit_sub_document();
         }
     }
 
