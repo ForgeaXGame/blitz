@@ -212,6 +212,22 @@ pub struct BaseDocument {
     /// every node is treated as damaged on every `resolve`, so the same damage
     /// pipeline reconstructs and relays out the whole tree.
     pub(crate) incremental_layout: bool,
+    /// Whether at least one full Taffy layout pass has completed since creation
+    /// or the last device/viewport change.
+    pub(crate) initial_layout_done: bool,
+    /// Monotonic generation bumped each time `resolve_with_repaint` propagates damage.
+    pub(crate) paint_generation: u64,
+    /// Monotonic generation bumped only when `resolve_layout` (Taffy) actually changes boxes.
+    pub(crate) layout_generation: u64,
+    /// Monotonic per-node geometry version generator for incremental `paint_bounds` and
+    /// `HoistedPaintChild::position` invalidation without full-tree rebuilds.
+    pub(crate) geometry_version_gen: u64,
+    /// Per-phase microsecond breakdown of the last `resolve_with_repaint` call:
+    /// `[style, damage, construct, deferred, layout, transform, paint_tree]`.
+    pub(crate) last_resolve_phases_us: [u32; 7],
+    /// Tracked elements with non-zero scroll offsets to avoid O(N_dom) slab scans in
+    /// `clamp_scroll_offsets_after_layout`.
+    pub(crate) scrolled_nodes: Vec<NodeId>,
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
@@ -467,6 +483,12 @@ impl BaseDocument {
             pending_device_changes: DeviceChanges::empty(),
             style_threading: config.style_threading,
             incremental_layout: config.incremental.unwrap_or(true),
+            initial_layout_done: false,
+            paint_generation: 1,
+            layout_generation: 1,
+            geometry_version_gen: 1,
+            last_resolve_phases_us: [0; 7],
+            scrolled_nodes: Vec::new(),
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
@@ -1048,6 +1070,9 @@ impl BaseDocument {
     ) -> Option<Node> {
         let mut node = self.remove_node_from_tree(node_id);
         if let Some(node) = &mut node {
+            if !self.scrolled_nodes.is_empty() {
+                self.scrolled_nodes.retain(|&id| id != node_id);
+            }
             on_drop(node_id);
             if let Some(before) = node.before() {
                 self.drop_node_ignoring_parent_with(before, on_drop);
@@ -2350,6 +2375,104 @@ impl BaseDocument {
     /// mutations or restyles) are reconstructed and have their layout caches
     /// cleared; in non-incremental mode every node is marked damaged at the
     /// start of each `resolve`, so everything is rebuilt each frame.
+    pub fn layout_generation(&self) -> u64 {
+        self.layout_generation
+    }
+
+    pub fn last_resolve_phases_us(&self) -> [u32; 7] {
+        self.last_resolve_phases_us
+    }
+
+    pub fn is_vertical_writing_mode(&self, node_id: NodeId) -> bool {
+        self.nodes.get(node_id).is_some_and(|node| {
+            node.primary_styles()
+                .is_some_and(|style| style.writing_mode.is_vertical())
+        })
+    }
+
+    /// Fast struct-field lookup for `border-top-left-radius` (horizontal component in CSS px),
+    /// avoiding Stylo CSSOM property-name parsing and string serialization on hot geometry queries.
+    pub fn resolved_border_top_left_radius_px(&self, node_id: NodeId, box_width_css: f32) -> f64 {
+        let Some(node) = self.nodes.get(node_id) else {
+            return 0.0;
+        };
+        let Some(style) = node.primary_styles() else {
+            return 0.0;
+        };
+        let px = style
+            .get_border()
+            .border_top_left_radius
+            .0
+            .width
+            .0
+            .resolve(style::values::computed::CSSPixelLength::new(
+                box_width_css.max(0.0),
+            ))
+            .px();
+        if px.is_finite() && px >= 0.0 {
+            f64::from(px)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn bump_paint_version_ancestors(&mut self, mut node_id: NodeId) {
+        self.paint_generation = self.paint_generation.wrapping_add(1).max(1);
+        let paint_gen = self.paint_generation;
+        let mut steps = 0usize;
+        while steps < 512 {
+            steps += 1;
+            let Some(node) = self.nodes.get_mut(node_id) else {
+                break;
+            };
+            node.paint_version = paint_gen;
+            let next = node.parent.or_else(|| node.shadow_host_id());
+            let Some(parent_id) = next else {
+                break;
+            };
+            node_id = parent_id;
+        }
+    }
+
+    /// Stamps `geometry_version` along all DOM/layout/containing-block ancestor chains of
+    /// `node_id` so `Node::paint_bounds` and `HoistedPaintChild::position` only recompute on
+    /// ancestors whose geometry actually changed.
+    pub(crate) fn bump_geometry_version_ancestors(&mut self, node_id: NodeId) {
+        self.geometry_version_gen = self.geometry_version_gen.wrapping_add(1).max(1);
+        let geom_gen = self.geometry_version_gen;
+        let mut stack: smallvec::SmallVec<[NodeId; 8]> = smallvec::smallvec![node_id];
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            if steps >= 512 {
+                break;
+            }
+            steps += 1;
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            if node.geometry_version == geom_gen {
+                continue;
+            }
+            node.geometry_version = geom_gen;
+            let dom_parent = node.parent.or_else(|| node.shadow_host_id());
+            let layout_parent = node.layout_parent.get();
+            let oof_cb = node.oof_containing_block.get();
+            if let Some(p) = dom_parent {
+                stack.push(p);
+            }
+            if let Some(lp) = layout_parent {
+                if Some(lp) != dom_parent {
+                    stack.push(lp);
+                }
+            }
+            if let Some(cb) = oof_cb {
+                if Some(cb) != dom_parent && Some(cb) != layout_parent {
+                    stack.push(cb);
+                }
+            }
+        }
+    }
+
     pub fn incremental_layout(&self) -> bool {
         self.incremental_layout
     }
@@ -2423,6 +2546,8 @@ impl BaseDocument {
         if changes.is_empty() {
             return;
         }
+
+        self.initial_layout_done = false;
 
         self.set_stylist_device(make_device(
             &self.viewport,
@@ -3106,11 +3231,20 @@ impl BaseDocument {
 
         let viewport = node.text_input_viewport_size();
 
+        let mut non_zero = false;
         if let Some(text_input) = node
             .element_data_mut()
             .and_then(|el| el.text_input_data_mut())
         {
             text_input.clamp_scroll_offset(viewport.width, viewport.height);
+            non_zero = text_input.scroll_offset != 0.0;
+        }
+        if non_zero {
+            if !self.scrolled_nodes.contains(&node_id) {
+                self.scrolled_nodes.push(node_id);
+            }
+        } else if !self.scrolled_nodes.is_empty() {
+            self.scrolled_nodes.retain(|&id| id != node_id);
         }
     }
 
