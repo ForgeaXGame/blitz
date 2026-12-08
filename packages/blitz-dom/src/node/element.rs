@@ -4,6 +4,7 @@ use kurbo::{Affine, Rect as KurboRect};
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, QualName, local_name};
 use selectors::matching::{ElementSelectorFlags, QuirksMode};
+use smallvec::SmallVec;
 use std::cell::Cell;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -48,6 +49,10 @@ pub struct ElementData {
 
     /// The elements id attribute parsed as an atom (if it has one)
     pub id: Option<Atom>,
+
+    /// Pre-tokenized class attribute atoms kept in sync with the `class` attribute.
+    /// Avoids splitting and global string-intern locking on every Stylo `has_class` / `each_class`.
+    pub classes: SmallVec<[Atom; 4]>,
 
     /// The element's attributes
     pub attrs: Attributes,
@@ -307,6 +312,7 @@ impl Clone for ElementData {
         Self {
             name: self.name.clone(),
             id: self.id.clone(),
+            classes: self.classes.clone(),
             attrs: self.attrs.clone(),
             is_focussable: self.is_focussable,
             style_attribute: self.style_attribute.clone(),
@@ -429,10 +435,16 @@ impl ElementData {
             .find(|attr| &attr.name.local == "id")
             .map(|attr| attr.value.as_ref())
             .map(|value: &str| Atom::from(value));
+        let classes = attrs
+            .iter()
+            .find(|attr| attr.name.local == local_name!("class"))
+            .map(|attr| Self::parse_class_atoms(&attr.value))
+            .unwrap_or_default();
 
         let mut data = ElementData {
             name,
             id: id_attr_atom,
+            classes,
             attrs: Attributes::new(attrs),
             is_focussable: false,
             style_attribute: Default::default(),
@@ -483,6 +495,23 @@ impl ElementData {
 
     pub fn attrs(&self) -> &[Attribute] {
         &self.attrs
+    }
+
+    pub fn parse_class_atoms(value: &str) -> SmallVec<[Atom; 4]> {
+        let mut out = SmallVec::new();
+        for tok in value.split_ascii_whitespace() {
+            out.push(Atom::from(tok));
+        }
+        out
+    }
+
+    pub fn sync_classes_attr(&mut self, value: Option<&str>) {
+        self.classes.clear();
+        if let Some(value) = value {
+            for tok in value.split_ascii_whitespace() {
+                self.classes.push(Atom::from(tok));
+            }
+        }
     }
 
     pub fn attr(&self, name: impl PartialEq<LocalName>) -> Option<&str> {
