@@ -844,13 +844,13 @@ impl crate::document::BaseDocument {
 
     pub fn resolve_stylist(&mut self, now: f64) {
         let mut stylo_phases_us = [0u32; 6];
-        let st0 = std::time::Instant::now();
+        let st0 = crate::util::PerfTimer::now();
         let shadow_was_dirty = self.shadow_styles_dirty;
         self.rebuild_shadow_styles();
-        stylo_phases_us[0] = st0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        stylo_phases_us[0] = st0.elapsed_us_u32();
         style::thread_state::enter(ThreadState::LAYOUT);
 
-        let st1 = std::time::Instant::now();
+        let st1 = crate::util::PerfTimer::now();
         let stylist_was_dirty = self.stylist_dirty;
         {
             let read_guard = self.guard.read();
@@ -868,6 +868,19 @@ impl crate::document::BaseDocument {
                 .process_style(root, Some(&self.snapshots));
         }
         self.stylist_dirty = false;
+
+        if (stylist_was_dirty || shadow_was_dirty)
+            && self.style_depends_on_attr(&local_name!("style"))
+        {
+            let guard_clone = self.guard.clone();
+            for (_, node) in self.nodes.iter_mut() {
+                if let Some(el) = node.element_data_mut() {
+                    if el.style_attr_dirty {
+                        el.ensure_style_attr_serialized(&guard_clone);
+                    }
+                }
+            }
+        }
 
         if stylist_was_dirty || shadow_was_dirty || self.live_has_tokens_need_rebuild {
             self.rebuild_live_has_tokens();
@@ -942,9 +955,13 @@ impl crate::document::BaseDocument {
                 self.selector_caches_rel_filter_dirty = false;
             }
         }
-        stylo_phases_us[1] = st1.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        stylo_phases_us[1] = st1.elapsed_us_u32();
 
-        // Mark actively animating nodes as dirty
+        // Mark actively animating nodes as dirty, pruning animations that are currently
+        // inside an already-cascaded constant keyframe plateau / delay window or belong
+        // to an entirely `visibility: hidden` subtree with zero `visibility: visible` descendants.
+        let mut invisible_skipped_nodes: smallvec::SmallVec<[NodeId; 4]> =
+            smallvec::SmallVec::new();
         let mut sets = self.animations.sets.write();
         for (key, set) in sets.iter_mut() {
             let node_id = NodeId::from_u64(key.node.id() as u64);
@@ -969,6 +986,51 @@ impl crate::document::BaseDocument {
                 continue;
             }
 
+            const TIME_F32_EPS_SECS: f64 = 2e-7;
+            for animation in set.animations.iter_mut() {
+                if animation.state == AnimationState::Pending
+                    && animation.started_at <= now + TIME_F32_EPS_SECS
+                {
+                    animation.state = AnimationState::Running;
+                }
+                animation.iterate_if_necessary(now + TIME_F32_EPS_SECS);
+
+                if animation.state == AnimationState::Running
+                    && animation.has_ended(now + TIME_F32_EPS_SECS)
+                {
+                    animation.state = AnimationState::Finished;
+                }
+            }
+
+            for transition in set.transitions.iter_mut() {
+                if transition.state == AnimationState::Pending
+                    && transition.start_time <= now + TIME_F32_EPS_SECS
+                {
+                    transition.state = AnimationState::Running;
+                }
+                if transition.state == AnimationState::Running
+                    && transition.has_ended(now + TIME_F32_EPS_SECS)
+                {
+                    transition.state = AnimationState::Finished;
+                }
+            }
+
+            if self.incremental_layout
+                && self.nodes[node_id].primary_styles().is_some()
+                && set.is_settled_at(now)
+            {
+                continue;
+            }
+
+            if self.incremental_layout
+                && key.pseudo_element.is_none()
+                && self.is_animation_target_effectively_invisible(node_id, set)
+            {
+                set.clear_settled_windows();
+                invisible_skipped_nodes.push(node_id);
+                continue;
+            }
+
             let anim_hint = if key.pseudo_element.is_none()
                 && self.nodes[node_id].primary_styles().is_some()
             {
@@ -988,30 +1050,10 @@ impl crate::document::BaseDocument {
                 RestyleHint::RESTYLE_SELF
             };
             self.nodes[node_id].set_restyle_hint(anim_hint);
-
-            for animation in set.animations.iter_mut() {
-                if animation.state == AnimationState::Pending && animation.started_at <= now {
-                    animation.state = AnimationState::Running;
-                }
-                animation.iterate_if_necessary(now);
-
-                if animation.state == AnimationState::Running && animation.has_ended(now) {
-                    animation.state = AnimationState::Finished;
-                }
-            }
-
-            for transition in set.transitions.iter_mut() {
-                if transition.state == AnimationState::Pending && transition.start_time <= now {
-                    transition.state = AnimationState::Running;
-                }
-                if transition.state == AnimationState::Running && transition.has_ended(now) {
-                    transition.state = AnimationState::Finished;
-                }
-            }
         }
         drop(sets);
 
-        let st2 = std::time::Instant::now();
+        let st2 = crate::util::PerfTimer::now();
         let mut persistent_caches = std::mem::take(&mut self.persistent_selector_caches);
         let use_parallel =
             matches!(self.style_threading, StyleThreading::Parallel) && !self.initial_layout_done;
@@ -1056,13 +1098,73 @@ impl crate::document::BaseDocument {
             stylo_phases_us[5] = traverser.damaged_elements.load(Ordering::Relaxed);
             nodes_needing_style_image_flush =
                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
+
+            // If a descendant inside a previously `visibility: hidden` animated subtree was just
+            // restyled to `visibility: visible` on this pass, immediately catch up the skipped
+            // ancestor animation so the newly visible child renders with zero frame lag.
+            if !invisible_skipped_nodes.is_empty() {
+                let mut newly_visible: smallvec::SmallVec<[NodeId; 4]> = smallvec::SmallVec::new();
+                {
+                    let sets_read = self.animations.sets.read();
+                    for &nid in &invisible_skipped_nodes {
+                        let key = AnimationSetKey::new_for_non_pseudo(TNode::opaque(&&self.nodes[nid]));
+                        if let Some(set) = sets_read.get(&key) {
+                            if !self.is_animation_target_effectively_invisible(nid, set) {
+                                newly_visible.push(nid);
+                            }
+                        }
+                    }
+                }
+                if !newly_visible.is_empty() {
+                    invisible_skipped_nodes.retain(|id| !newly_visible.contains(id));
+                    for nid in newly_visible {
+                        self.nodes[nid].set_restyle_hint(
+                            RestyleHint::RESTYLE_CSS_ANIMATIONS
+                                | RestyleHint::RESTYLE_CSS_TRANSITIONS,
+                        );
+                    }
+                    let catchup_guards = StylesheetGuards {
+                        author: &guard.read(),
+                        ua_or_user: &guard.read(),
+                    };
+                    let catchup_ctx = SharedStyleContext {
+                        traversal_flags: TraversalFlags::empty(),
+                        stylist: &self.stylist,
+                        options: GLOBAL_STYLE_DATA.options.clone(),
+                        guards: catchup_guards,
+                        visited_styles_enabled: false,
+                        animations: self.animations.clone(),
+                        current_time_for_animations: now,
+                        snapshot_map: &self.snapshots,
+                        registered_speculative_painters: &RegisteredPaintersImpl,
+                    };
+                    let catchup_root = self.root_element();
+                    let catchup_tok = RecalcStyle::pre_traverse(catchup_root, &catchup_ctx);
+                    if catchup_tok.should_traverse() {
+                        let mut catchup_trav = RecalcStyle::new(catchup_ctx);
+                        style::driver::traverse_dom_with_selector_caches(
+                            &catchup_trav,
+                            catchup_tok,
+                            None,
+                            Some(&mut persistent_caches),
+                        );
+                        stylo_phases_us[4] = stylo_phases_us[4]
+                            .saturating_add(catchup_trav.visited_elements.load(Ordering::Relaxed));
+                        stylo_phases_us[5] = stylo_phases_us[5]
+                            .saturating_add(catchup_trav.damaged_elements.load(Ordering::Relaxed));
+                        nodes_needing_style_image_flush.extend(std::mem::take(
+                            catchup_trav.nodes_needing_style_image_flush.get_mut().unwrap(),
+                        ));
+                    }
+                }
+            }
         }
         self.persistent_selector_caches = persistent_caches;
         self.pending_style_image_nodes
             .extend(nodes_needing_style_image_flush);
-        stylo_phases_us[2] = st2.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        stylo_phases_us[2] = st2.elapsed_us_u32();
 
-        let st3 = std::time::Instant::now();
+        let st3 = crate::util::PerfTimer::now();
         for opaque in self.snapshots.keys() {
             let id = NodeId::from_u64(opaque.id() as u64);
             if let Some(node) = self.nodes.get_mut(id) {
@@ -1102,11 +1204,18 @@ impl crate::document::BaseDocument {
             }
             true
         });
+        for (key, set) in sets.iter_mut() {
+            let node_id = NodeId::from_u64(key.node.id() as u64);
+            if key.pseudo_element.is_none() && invisible_skipped_nodes.contains(&node_id) {
+                continue;
+            }
+            set.mark_settled_at(now);
+        }
         self.has_active_animations = sets.values().any(|state| state.needs_animation_ticks());
 
         // Maybe run garbage collection. Stylo has internal to determine whether to run or not.
         self.stylist.rule_tree().maybe_gc();
-        stylo_phases_us[3] = st3.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        stylo_phases_us[3] = st3.elapsed_us_u32();
         self.last_stylo_phases_us = stylo_phases_us;
 
         style::thread_state::exit(ThreadState::LAYOUT);
@@ -1394,6 +1503,22 @@ impl selectors::Element for BlitzNode<'_> {
         local_name: &GenericAtomIdent<LocalNameStaticSet>,
         operation: &AttrSelectorOperation<&AtomString>,
     ) -> bool {
+        if local_name.0 == local_name!("style") {
+            if let Some(el) = self.element_data() {
+                if el.style_attr_dirty {
+                    let ns_ok = match ns {
+                        NamespaceConstraint::Any => true,
+                        NamespaceConstraint::Specific(ns) => ns.0 == ns!(),
+                    };
+                    if !ns_ok {
+                        return false;
+                    }
+                    return el
+                        .serialized_style_attr()
+                        .is_some_and(|val| operation.eval_str(&val));
+                }
+            }
+        }
         let Some(attrs) = self.data.attrs() else {
             return false;
         };

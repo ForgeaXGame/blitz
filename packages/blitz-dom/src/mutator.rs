@@ -358,6 +358,16 @@ impl DocumentMutator<'_> {
         };
         let is_style_attr = name.local == local_name!("style");
         let is_value_attr = name.local == local_name!("value");
+        if is_style_attr
+            && self.doc.nodes[node_id]
+                .element_data()
+                .is_some_and(|el| el.style_attr_dirty)
+        {
+            let guard = self.doc.guard.clone();
+            if let Some(el) = self.doc.nodes[node_id].element_data_mut() {
+                el.ensure_style_attr_serialized(&guard);
+            }
+        }
         if !is_value_attr
             && self.doc.nodes[node_id]
                 .element_data()
@@ -614,6 +624,16 @@ impl DocumentMutator<'_> {
             self.doc.set_dialog_modal(node_id, false);
         }
         let is_style_attr = name.local == local_name!("style");
+        if is_style_attr
+            && self.doc.nodes[node_id]
+                .element_data()
+                .is_some_and(|el| el.style_attr_dirty)
+        {
+            let guard = self.doc.guard.clone();
+            if let Some(el) = self.doc.nodes[node_id].element_data_mut() {
+                el.ensure_style_attr_serialized(&guard);
+            }
+        }
         if self.doc.nodes[node_id]
             .element_data()
             .and_then(|el| el.attrs.iter().find(|a| a.name == name))

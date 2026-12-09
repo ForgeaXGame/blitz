@@ -867,28 +867,163 @@ impl BaseDocument {
     }
 
     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
-        let node = &mut self.nodes[node_id];
-        let did_change = node.element_data_mut().unwrap().set_style_property(
-            name,
-            value,
-            &self.guard,
-            self.url.url_extra_data(),
-        );
-        if did_change {
-            node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
-        }
+        let _ = self.set_style_property_in_place(node_id, name, value, false);
     }
 
     pub fn remove_style_property(&mut self, node_id: NodeId, name: &str) {
-        let node = &mut self.nodes[node_id];
-        let did_change = node.element_data_mut().unwrap().remove_style_property(
-            name,
-            &self.guard,
-            self.url.url_extra_data(),
-        );
-        if did_change {
-            node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+        let _ = self.remove_style_property_in_place(node_id, name);
+    }
+
+    /// Reads a single CSS property's canonical inline value directly from the element's
+    /// `PropertyDeclarationBlock` without serializing or reparsing the `style` attribute.
+    pub fn get_style_property_value(&self, node_id: NodeId, name: &str) -> String {
+        let Some(el) = self.nodes.get(node_id).and_then(|n| n.element_data()) else {
+            return String::new();
+        };
+        el.get_style_property_value(name, &self.guard, &self.url.url_extra_data())
+    }
+
+    /// Reads a single CSS property's inline priority (`"important"` or `""`).
+    pub fn get_style_property_priority(&self, node_id: NodeId, name: &str) -> &'static str {
+        let Some(el) = self.nodes.get(node_id).and_then(|n| n.element_data()) else {
+            return "";
+        };
+        el.get_style_property_priority(name, &self.guard, &self.url.url_extra_data())
+    }
+
+    /// Mutates a single inline CSS property in-place on `PropertyDeclarationBlock` with lazy
+    /// `style` attribute string serialization and exact `[style...]` / `:has([style])` selector
+    /// invalidation.
+    pub fn set_style_property_in_place(
+        &mut self,
+        node_id: NodeId,
+        name: &str,
+        value: &str,
+        important: bool,
+    ) -> crate::node::StyleMutationResult {
+        use crate::node::StyleMutationResult;
+
+        let (in_doc, had_style_attr) = {
+            let Some(node) = self.nodes.get(node_id) else {
+                return StyleMutationResult::Invalid;
+            };
+            let Some(el) = node.element_data() else {
+                return StyleMutationResult::Invalid;
+            };
+            (
+                node.flags.is_in_document(),
+                el.has_attr(local_name!("style")),
+            )
+        };
+
+        let style_local = local_name!("style");
+        let depends_on_style_attr = in_doc && self.style_depends_on_attr(&style_local);
+        let tracks_live_has_style = in_doc
+            && !had_style_attr
+            && self
+                .live_has_attr_counts
+                .contains_key(style::values::GenericAtomIdent::cast(&style_local));
+
+        if depends_on_style_attr {
+            let guard_clone = self.guard.clone();
+            if let Some(el) = self.nodes[node_id].element_data_mut() {
+                el.ensure_style_attr_serialized(&guard_clone);
+            }
+            self.snapshot_node_for_attr(node_id, &style_local);
         }
+        if tracks_live_has_style {
+            self.note_live_has_tokens_for_node(node_id, false);
+        }
+
+        let url_data = self.url.url_extra_data();
+        let guard_clone = self.guard.clone();
+        let result = self.nodes[node_id]
+            .element_data_mut()
+            .unwrap()
+            .set_style_property_with_importance(name, value, important, &guard_clone, &url_data);
+
+        if tracks_live_has_style {
+            self.note_live_has_tokens_for_node(node_id, true);
+        }
+
+        if result == StyleMutationResult::Changed {
+            if depends_on_style_attr {
+                if let Some(el) = self.nodes[node_id].element_data_mut() {
+                    el.ensure_style_attr_serialized(&guard_clone);
+                }
+            }
+            let node = &mut self.nodes[node_id];
+            let hint = if depends_on_style_attr {
+                RestyleHint::RESTYLE_SELF | RestyleHint::RESTYLE_STYLE_ATTRIBUTE
+            } else {
+                RestyleHint::RESTYLE_STYLE_ATTRIBUTE
+            };
+            node.set_restyle_hint(hint);
+            if in_doc {
+                node.mark_damaged();
+                node.mark_ancestors_dirty();
+            }
+        }
+        result
+    }
+
+    /// Removes a CSS property (or shorthand's longhands) in-place and returns `(result, old_value)`.
+    pub fn remove_style_property_in_place(
+        &mut self,
+        node_id: NodeId,
+        name: &str,
+    ) -> (crate::node::StyleMutationResult, String) {
+        use crate::node::StyleMutationResult;
+
+        let in_doc = match self.nodes.get(node_id) {
+            Some(node) if node.is_element() => node.flags.is_in_document(),
+            _ => return (StyleMutationResult::Invalid, String::new()),
+        };
+        let style_local = local_name!("style");
+        let depends_on_style_attr = in_doc && self.style_depends_on_attr(&style_local);
+        if depends_on_style_attr {
+            let guard_clone = self.guard.clone();
+            if let Some(el) = self.nodes[node_id].element_data_mut() {
+                el.ensure_style_attr_serialized(&guard_clone);
+            }
+            self.snapshot_node_for_attr(node_id, &style_local);
+        }
+
+        let url_data = self.url.url_extra_data();
+        let guard_clone = self.guard.clone();
+        let (result, old_val) = self.nodes[node_id]
+            .element_data_mut()
+            .unwrap()
+            .remove_style_property_returning_old(name, &guard_clone, &url_data);
+
+        if result == StyleMutationResult::Changed {
+            if depends_on_style_attr {
+                if let Some(el) = self.nodes[node_id].element_data_mut() {
+                    el.ensure_style_attr_serialized(&guard_clone);
+                }
+            }
+            let node = &mut self.nodes[node_id];
+            let hint = if depends_on_style_attr {
+                RestyleHint::RESTYLE_SELF | RestyleHint::RESTYLE_STYLE_ATTRIBUTE
+            } else {
+                RestyleHint::RESTYLE_STYLE_ATTRIBUTE
+            };
+            node.set_restyle_hint(hint);
+            if in_doc {
+                node.mark_damaged();
+                node.mark_ancestors_dirty();
+            }
+        }
+        (result, old_val)
+    }
+
+    #[inline]
+    pub fn has_custom_widgets_or_subdocs(&self) -> bool {
+        #[cfg(feature = "custom-widget")]
+        if !self.custom_widget_nodes.is_empty() {
+            return true;
+        }
+        !self.sub_document_nodes.is_empty()
     }
 
     pub fn sub_document_node_ids(&self) -> Vec<NodeId> {
@@ -1203,6 +1338,9 @@ impl BaseDocument {
 
         match &mut data {
             NodeData::Element(elem) | NodeData::AnonymousBlock(elem) => {
+                if elem.style_attr_dirty {
+                    elem.ensure_style_attr_serialized(self.guard());
+                }
                 if let Some(arc) = elem.style_attribute.as_mut() {
                     let read_guard = self.guard().read();
                     let block = arc.read_with(&read_guard);
@@ -1705,6 +1843,17 @@ impl BaseDocument {
                 .snapshots
                 .get_mut(&opaque_node_id)
                 .is_none_or(|snapshot| snapshot.attrs.is_none());
+
+        if needs_attrs
+            && self.nodes[node_id]
+                .element_data()
+                .is_some_and(|el| el.style_attr_dirty)
+        {
+            let guard_clone = self.guard.clone();
+            if let Some(el) = self.nodes[node_id].element_data_mut() {
+                el.ensure_style_attr_serialized(&guard_clone);
+            }
+        }
 
         let attrs = if needs_attrs {
             let node = &self.nodes[node_id];
@@ -2655,6 +2804,187 @@ impl BaseDocument {
 
     pub fn is_animating(&self) -> bool {
         self.has_active_animations || self.clock_drives_paint()
+    }
+
+    /// Returns `true` only when `node_id` and its ENTIRE flattened descendant subtree
+    /// (including shadow trees and `::before`/`::after` pseudo-elements) are resolved with
+    /// non-`visible` CSS `visibility`, AND all active animations/transitions on `node_id`
+    /// mutate strictly non-layout visual/transform properties (never `visibility` or box size).
+    ///
+    /// Crucially preserves CSS `visibility: hidden` parent + `visibility: visible` descendant
+    /// semantics: if ANY descendant has `visibility: visible` (or unresolved style), this
+    /// returns `false` so parent and child animations never miss a single frame.
+    pub(crate) fn is_animation_target_effectively_invisible(
+        &self,
+        node_id: NodeId,
+        set: &style::animation::ElementAnimationSet,
+    ) -> bool {
+        use style::animation::AnimationState;
+        use style::computed_values::visibility::T as StyloVisibility;
+        use style::properties::{LonghandId, PropertyDeclarationId};
+
+        fn is_pure_visual_prop(id: PropertyDeclarationId<'_>) -> bool {
+            let PropertyDeclarationId::Longhand(lh) = id else {
+                return false;
+            };
+            matches!(
+                lh,
+                LonghandId::Opacity
+                    | LonghandId::Transform
+                    | LonghandId::Translate
+                    | LonghandId::Rotate
+                    | LonghandId::Scale
+                    | LonghandId::TransformOrigin
+                    | LonghandId::Color
+                    | LonghandId::BackgroundColor
+                    | LonghandId::BorderTopColor
+                    | LonghandId::BorderRightColor
+                    | LonghandId::BorderBottomColor
+                    | LonghandId::BorderLeftColor
+                    | LonghandId::OutlineColor
+                    | LonghandId::Filter
+                    | LonghandId::BackdropFilter
+                    | LonghandId::BoxShadow
+                    | LonghandId::TextShadow
+            )
+        }
+
+        let Some(root_node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        let Some(root_style) = root_node.primary_styles() else {
+            return false;
+        };
+        if root_style.clone_display().is_none()
+            || root_style.clone_visibility() == StyloVisibility::Visible
+        {
+            return false;
+        }
+
+        for anim in &set.animations {
+            if anim.state != AnimationState::Canceled
+                && !anim.properties_changed().iter().all(is_pure_visual_prop)
+            {
+                return false;
+            }
+        }
+        for trans in &set.transitions {
+            if trans.state != AnimationState::Canceled
+                && !is_pure_visual_prop(trans.property_animation.property_id())
+            {
+                return false;
+            }
+        }
+
+        let mut stack: smallvec::SmallVec<[NodeId; 16]> = smallvec::SmallVec::new();
+        let enqueue_subnodes =
+            |n: &crate::Node, stk: &mut smallvec::SmallVec<[NodeId; 16]>| {
+                if let Some(pe) = n.before() {
+                    stk.push(pe);
+                }
+                if let Some(pe) = n.after() {
+                    stk.push(pe);
+                }
+                if let Some(sr) = n.shadow_root_id() {
+                    stk.push(sr);
+                }
+                for &cid in &n.children {
+                    stk.push(cid);
+                }
+            };
+        enqueue_subnodes(root_node, &mut stack);
+
+        while let Some(cid) = stack.pop() {
+            let Some(child) = self.nodes.get(cid) else {
+                continue;
+            };
+            if child.is_element() || child.is_anonymous() {
+                let Some(st) = child.primary_styles() else {
+                    if child.is_element() {
+                        return false;
+                    }
+                    enqueue_subnodes(child, &mut stack);
+                    continue;
+                };
+                if st.clone_display().is_none() {
+                    continue;
+                }
+                if st.clone_visibility() == StyloVisibility::Visible {
+                    return false;
+                }
+            }
+            enqueue_subnodes(child, &mut stack);
+        }
+
+        true
+    }
+
+    /// Returns the earliest timestamp (in seconds) at which any active animation, transition,
+    /// or clock-driven paint source requires a resolve tick, or `None` when completely idle.
+    pub fn next_animation_wake_secs(&self, now: f64) -> Option<f64> {
+        if !self.initial_layout_done || self.clock_drives_paint() {
+            return Some(now);
+        }
+        if !self.has_active_animations {
+            return None;
+        }
+        let sets = self.animations.sets.read();
+        let mut earliest: Option<f64> = None;
+        let mut consider = |t: f64| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+        for (key, set) in sets.iter() {
+            if !set.needs_animation_ticks() {
+                continue;
+            }
+            let node_id = NodeId::from_u64(key.node.id() as u64);
+            let in_doc = self
+                .nodes
+                .get(node_id)
+                .is_some_and(|node| node.flags.is_in_document());
+            if !in_doc {
+                continue;
+            }
+            if key.pseudo_element.is_none()
+                && self.is_animation_target_effectively_invisible(node_id, set)
+            {
+                if let Some(end) = set.finite_end_wake_time() {
+                    consider(end.max(now));
+                }
+                continue;
+            }
+            if let Some(wake) = set.next_wake_time(now) {
+                consider(wake);
+            }
+        }
+        earliest
+    }
+
+    /// Whether the document requires an immediate clock tick at `now` (in seconds).
+    #[inline]
+    pub fn needs_clock_tick_at(&self, now: f64) -> bool {
+        self.next_animation_wake_secs(now)
+            .is_some_and(|wake| wake <= now)
+    }
+
+    /// Returns true if `node_id` currently owns an active CSS `@keyframes` animation or transition.
+    pub fn has_active_node_animation(&self, node_id: NodeId) -> bool {
+        if !self.has_active_animations {
+            return false;
+        }
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        let key = style::animation::AnimationSetKey::new(style::dom::TNode::opaque(&node), None);
+        self.animations.has_active_animations(&key) || self.animations.has_active_transitions(&key)
+    }
+
+    /// Returns true if `node_id` has an active non-zero scroll offset tracked by the document.
+    pub fn is_active_scroll_container(&self, node_id: NodeId) -> bool {
+        self.scrolled_nodes.contains(&node_id)
     }
 
     pub(crate) fn clock_drives_paint(&self) -> bool {
