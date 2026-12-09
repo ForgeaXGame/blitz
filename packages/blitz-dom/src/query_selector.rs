@@ -13,10 +13,17 @@ use crate::{BaseDocument, Node};
 impl BaseDocument {
     /// Find the node with the specified id attribute (if one exists).
     /// If multiple nodes have the same id, the first in tree order is returned.
+    #[inline]
+    fn is_live_light_tree_node(&self, node_id: NodeId) -> bool {
+        self.nodes
+            .get(node_id)
+            .is_some_and(|n| n.flags.is_in_document() && n.containing_shadow_id().is_none())
+    }
+
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
         match self.nodes_to_id.get(id)?.as_slice() {
             [] => None,
-            [node_id] => Some(*node_id),
+            [node_id] => self.is_live_light_tree_node(*node_id).then_some(*node_id),
             candidates => self.first_in_tree_order(candidates),
         }
     }
@@ -213,16 +220,24 @@ impl BaseDocument {
                 None
             };
             if let Some(id_val) = id_target {
-                match self.nodes_to_id.get(id_val).map(|v| v.as_slice()) {
-                    None | Some([]) => return Some(SmallVec::new()),
-                    Some([only]) if *only != scope => {
-                        let mut out = SmallVec::new();
-                        out.push(*only);
-                        return Some(out);
+                let Some(candidates) = self.nodes_to_id.get(id_val) else {
+                    return Some(SmallVec::new());
+                };
+                let mut live_match: Option<NodeId> = None;
+                for &nid in candidates {
+                    if nid != scope && self.is_live_light_tree_node(nid) {
+                        if live_match.is_some() {
+                            // Duplicate live light-DOM IDs: fall back to Stylo traversal for exact tree order.
+                            return None;
+                        }
+                        live_match = Some(nid);
                     }
-                    // Duplicate IDs: fall back to Stylo traversal to guarantee exact tree order.
-                    _ => return None,
                 }
+                let mut out = SmallVec::new();
+                if let Some(only) = live_match {
+                    out.push(only);
+                }
+                return Some(out);
             }
         }
 
@@ -309,11 +324,20 @@ impl BaseDocument {
                     };
                     let matches_left = |el: &crate::ElementData| -> bool {
                         match &pred {
-                            LeftPred::Attr(local, val) => el.attrs().iter().any(|a| {
-                                a.name.ns == markup5ever::ns!()
-                                    && a.name.local == *local
-                                    && a.value == *val
-                            }),
+                            LeftPred::Attr(local, val) => {
+                                if *local == markup5ever::local_name!("style")
+                                    && el.style_attr_dirty
+                                {
+                                    return el
+                                        .serialized_style_attr()
+                                        .is_some_and(|s| s == *val);
+                                }
+                                el.attrs().iter().any(|a| {
+                                    a.name.ns == markup5ever::ns!()
+                                        && a.name.local == *local
+                                        && a.value == *val
+                                })
+                            },
                             LeftPred::Class(atom) => el.classes.iter().any(|c| *c == *atom),
                             LeftPred::Id(atom) => el.id.as_ref().is_some_and(|id| *id == *atom),
                         }

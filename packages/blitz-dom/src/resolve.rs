@@ -70,6 +70,8 @@ impl BaseDocument {
         }
 
         let clock_drives_paint = self.clock_drives_paint();
+        let had_scroll_animation =
+            self.scroll_animation != crate::scrolling::ScrollAnimationState::None;
         self.resolve_scroll_animation();
         let scrollbar_expired = self.prune_expired_scrollbars();
 
@@ -82,9 +84,9 @@ impl BaseDocument {
 
         let mut phases_us = [0u32; 7];
         // we need to resolve stylist first since it will need to drive our layout bits
-        let pt0 = std::time::Instant::now();
+        let pt0 = crate::util::PerfTimer::now();
         self.resolve_stylist(current_time_for_animations);
-        phases_us[0] = pt0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        phases_us[0] = pt0.elapsed_us_u32();
         timer.record_time("style");
 
         // Non-incremental mode is "every node is damaged every frame": mark the
@@ -96,15 +98,15 @@ impl BaseDocument {
         }
 
         // Propagate damage flags (from mutation and restyles) up and down the tree
-        let pt1 = std::time::Instant::now();
+        let pt1 = crate::util::PerfTimer::now();
         self.paint_generation = self.paint_generation.wrapping_add(1).max(1);
         let damage = self.propagate_damage_flags(root_node_id);
-        phases_us[1] = pt1.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        phases_us[1] = pt1.elapsed_us_u32();
         timer.record_time("damage");
 
         // Fix up tree for layout (insert anonymous blocks as necessary, etc) only when
         // box construction damage occurred (or on initial / non-incremental layout).
-        let pt2 = std::time::Instant::now();
+        let pt2 = crate::util::PerfTimer::now();
         let structural_box_changed = if !self.initial_layout_done
             || !self.incremental_layout
             || damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT)
@@ -117,15 +119,15 @@ impl BaseDocument {
         } else {
             false
         };
-        phases_us[2] = pt2.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        phases_us[2] = pt2.elapsed_us_u32();
 
-        let pt3 = std::time::Instant::now();
+        let pt3 = crate::util::PerfTimer::now();
         self.resolve_deferred_tasks();
         // Flush background/mask images from style to dedicated storage on the
         // nodes whose style changed (queued by the style traversal and by
         // pseudo-element box construction), fetching any not-yet-loaded images.
         self.flush_pending_style_images();
-        phases_us[3] = pt3.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        phases_us[3] = pt3.elapsed_us_u32();
         timer.record_time("pconstruct");
 
         // Next we resolve layout only when layout-affecting damage occurred (or on the
@@ -150,16 +152,16 @@ impl BaseDocument {
             || structural_box_changed
             || crate::layout::damage::damage_rebuilds_paint_tree(damage);
         if needs_layout {
-            let pt4 = std::time::Instant::now();
+            let pt4 = crate::util::PerfTimer::now();
             let layout_boxes_changed = self.resolve_layout();
             if was_initial_layout || layout_boxes_changed || structural_box_changed {
                 self.layout_generation = self.layout_generation.wrapping_add(1).max(1);
             }
-            phases_us[4] = pt4.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            phases_us[4] = pt4.elapsed_us_u32();
             timer.record_time("layout");
         }
         if needs_transforms {
-            let pt5 = std::time::Instant::now();
+            let pt5 = crate::util::PerfTimer::now();
             if was_initial_layout || !self.incremental_layout {
                 self.nodes.bump_geometry_generation();
             }
@@ -167,17 +169,17 @@ impl BaseDocument {
             // Resolve transforms (stamps per-node `geometry_version` only on updated subtrees)
             self.resolve_transforms(root_node_id);
             self.clamp_scroll_offsets_after_layout();
-            phases_us[5] = pt5.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            phases_us[5] = pt5.elapsed_us_u32();
             timer.record_time("transform");
         }
         self.prepare_validation_message();
 
         // Build paint children / stacking contexts only when paint-tree topology may have changed.
         if needs_paint_tree {
-            let pt6 = std::time::Instant::now();
+            let pt6 = crate::util::PerfTimer::now();
             self.geometry_version_gen = self.geometry_version_gen.wrapping_add(1).max(1);
             self.build_paint_tree(root_node_id);
-            phases_us[6] = pt6.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            phases_us[6] = pt6.elapsed_us_u32();
             timer.record_time("paint_tree");
         }
         if needs_layout {
@@ -198,7 +200,9 @@ impl BaseDocument {
         // pass (the clearing loop would otherwise wipe them). Any resulting
         // restyle is picked up on the next resolve pass; a redraw is requested
         // if the hovered node actually changes.
-        self.refresh_hover();
+        if was_initial_layout || !damage.is_empty() || had_scroll_animation {
+            self.refresh_hover();
+        }
 
         let mut subdoc_is_animating = false;
         for &node_id in &self.sub_document_nodes {
