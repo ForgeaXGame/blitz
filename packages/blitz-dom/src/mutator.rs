@@ -7,6 +7,8 @@ use crate::layout::damage::{ALL_DAMAGE, CONSTRUCT_BOX};
 use style::selector_parser::RestyleDamage;
 use crate::net::{ImageHandler, ResourceHandler, StylesheetHandler};
 use crate::node::{CanvasData, NodeFlags, SpecialElementData};
+#[cfg(feature = "file-input")]
+use crate::qual_name;
 use crate::stylo_device::DeviceChanges;
 use crate::util::ImageType;
 use crate::{Attribute, BaseDocument, Document, ElementData, Node, NodeData, QualName, local_name};
