@@ -72,6 +72,14 @@ pub enum Resource {
     /// Stylesheet loaded for an `@import` rule, to be attached to the rule on the document thread
     ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
     Font(Bytes, FontFaceOverrides),
+    /// Local font candidates from `@font-face { src: local(...), ... }` (CSS Fonts 4 §4.3),
+    /// paired with the first supported fallback `url(...)` source if none of the preceding
+    /// local font names match a locally available face.
+    LocalFont {
+        local_names: Vec<String>,
+        fallback_url: Option<(Url, FontFaceSourceFormatKeyword)>,
+        overrides: FontFaceOverrides,
+    },
     /// HTML fetched for an `<iframe>` element's `src`
     DocumentSrc(String),
     None,
@@ -412,18 +420,19 @@ pub(crate) fn fetch_font_face(
     )
 }
 
-/// Fetch the fonts of the `@font-face` rules among `rules`
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn fetch_font_face_rules<'a>(
+pub(crate) struct FontFacePlan {
+    pub(crate) local_names: Vec<String>,
+    pub(crate) fallback_url: Option<(Url, FontFaceSourceFormatKeyword)>,
+    pub(crate) overrides: FontFaceOverrides,
+}
+
+/// Extract ordered `@font-face` source plans from `rules` per CSS Fonts 4 §4.3:
+/// collect leading `local(...)` candidates in declaration order up to the first
+/// supported `url(...)` source (if any).
+pub(crate) fn collect_font_face_plans<'a>(
     rules: impl Iterator<Item = &'a CssRule>,
-    tx: Sender<DocumentEvent>,
-    doc_id: usize,
-    node_id: Option<NodeId>,
-    network_provider: &Arc<dyn NetProvider>,
-    shell_provider: &Arc<dyn ShellProvider>,
     read_guard: &SharedRwLockReadGuard,
-    abort_signal: Option<&AbortSignal>,
-) {
+) -> Vec<FontFacePlan> {
     rules
         .filter_map(|rule| match rule {
             CssRule::FontFace(font_face) => {
@@ -461,93 +470,161 @@ pub(crate) fn fetch_font_face_rules<'a>(
                     descent_override: parse_metric_override(descriptor.descent_override.as_ref()),
                     line_gap_override: parse_metric_override(descriptor.line_gap_override.as_ref()),
                 };
-                Some((src, overrides))
+
+                let mut local_names = Vec::new();
+                let mut fallback_url = None;
+                for source in src.0.iter() {
+                    match source {
+                        Source::Local(name) => {
+                            let name_str: &str = name.name.as_ref();
+                            if !name_str.is_empty() {
+                                local_names.push(name_str.to_string());
+                            }
+                        }
+                        Source::Url(url_source) => {
+                            if let Some(resolved) = resolve_font_url_source(url_source) {
+                                fallback_url = Some(resolved);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if local_names.is_empty() && fallback_url.is_none() {
+                    return None;
+                }
+                Some(FontFacePlan {
+                    local_names,
+                    fallback_url,
+                    overrides,
+                })
             }
             _ => None,
         })
-        .for_each(|(source_list, overrides)| {
-            // Find the first font source in the source list that specifies a font of a type
-            // that we support.
-            let preferred_source = source_list
-                .0
-                .iter()
-                .filter_map(|source| match source {
-                    Source::Url(url_source) => Some(url_source),
-                    // TODO: support local fonts in @font-face
-                    Source::Local(_) => None,
-                })
-                .find_map(|url_source| {
-                    let mut format = match &url_source.format_hint {
-                        Some(FontFaceSourceFormat::Keyword(fmt)) => *fmt,
-                        Some(FontFaceSourceFormat::String(str)) => match str.as_str() {
-                            "woff2" => FontFaceSourceFormatKeyword::Woff2,
-                            "ttf" => FontFaceSourceFormatKeyword::Truetype,
-                            "otf" => FontFaceSourceFormatKeyword::Opentype,
-                            _ => FontFaceSourceFormatKeyword::None,
-                        },
-                        _ => FontFaceSourceFormatKeyword::None,
-                    };
-                    // A url with no extension, such as a `data:` url, is
-                    // sniffed from its bytes once fetched.
-                    if format == FontFaceSourceFormatKeyword::None
-                        && let Some((_, end)) = url_source.url.as_str().rsplit_once('.')
-                    {
-                        format = match end {
-                            "woff2" => FontFaceSourceFormatKeyword::Woff2,
-                            "woff" => FontFaceSourceFormatKeyword::Woff,
-                            "ttf" => FontFaceSourceFormatKeyword::Truetype,
-                            "otf" => FontFaceSourceFormatKeyword::Opentype,
-                            "svg" => FontFaceSourceFormatKeyword::Svg,
-                            "eot" => FontFaceSourceFormatKeyword::EmbeddedOpentype,
-                            _ => FontFaceSourceFormatKeyword::None,
-                        }
-                    }
+        .collect()
+}
 
-                    if matches!(
-                        format,
-                        FontFaceSourceFormatKeyword::Svg
-                            | FontFaceSourceFormatKeyword::EmbeddedOpentype
-                    ) {
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!("Skipping unsupported font of type {:?}", format);
-                        return None;
-                    }
+fn resolve_font_url_source(
+    url_source: &style::font_face::UrlSource,
+) -> Option<(Url, FontFaceSourceFormatKeyword)> {
+    let mut format = match &url_source.format_hint {
+        Some(FontFaceSourceFormat::Keyword(fmt)) => *fmt,
+        Some(FontFaceSourceFormat::String(str)) => match str.as_str() {
+            "woff2" => FontFaceSourceFormatKeyword::Woff2,
+            "ttf" => FontFaceSourceFormatKeyword::Truetype,
+            "otf" => FontFaceSourceFormatKeyword::Opentype,
+            _ => FontFaceSourceFormatKeyword::None,
+        },
+        _ => FontFaceSourceFormatKeyword::None,
+    };
+    // A url with no extension, such as a `data:` url, is
+    // sniffed from its bytes once fetched.
+    if format == FontFaceSourceFormatKeyword::None
+        && let Some((_, end)) = url_source.url.as_str().rsplit_once('.')
+    {
+        format = match end {
+            "woff2" => FontFaceSourceFormatKeyword::Woff2,
+            "woff" => FontFaceSourceFormatKeyword::Woff,
+            "ttf" => FontFaceSourceFormatKeyword::Truetype,
+            "otf" => FontFaceSourceFormatKeyword::Opentype,
+            "svg" => FontFaceSourceFormatKeyword::Svg,
+            "eot" => FontFaceSourceFormatKeyword::EmbeddedOpentype,
+            _ => FontFaceSourceFormatKeyword::None,
+        }
+    }
 
-                    #[cfg(not(feature = "woff"))]
-                    if matches!(
-                        format,
-                        FontFaceSourceFormatKeyword::Woff | FontFaceSourceFormatKeyword::Woff2
-                    ) {
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!("Skipping unsupported font of type {:?}", format);
-                        return None;
-                    }
+    if matches!(
+        format,
+        FontFaceSourceFormatKeyword::Svg | FontFaceSourceFormatKeyword::EmbeddedOpentype
+    ) {
+        #[cfg(feature = "tracing")]
+        tracing::warn!("Skipping unsupported font of type {:?}", format);
+        return None;
+    }
 
-                    // A relative url with no base url to resolve against
-                    // yields None; skip the source instead of panicking
-                    let Some(url) = url_source.url.url() else {
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!("Skipping @font-face source with unresolvable url");
-                        return None;
-                    };
-                    let url = url.as_ref().clone();
-                    Some((url, format))
-                });
+    #[cfg(not(feature = "woff"))]
+    if matches!(
+        format,
+        FontFaceSourceFormatKeyword::Woff | FontFaceSourceFormatKeyword::Woff2
+    ) {
+        #[cfg(feature = "tracing")]
+        tracing::warn!("Skipping unsupported font of type {:?}", format);
+        return None;
+    }
 
-            if let Some((url, format)) = preferred_source {
-                network_provider.fetch(
-                    doc_id,
-                    stamped_request(url, abort_signal),
-                    ResourceHandler::boxed(
-                        tx.clone(),
-                        doc_id,
-                        node_id,
-                        shell_provider.clone(),
-                        FontFaceHandler { format, overrides },
-                    ),
-                );
-            }
-        })
+    // A relative url with no base url to resolve against
+    // yields None; skip the source instead of panicking
+    let Some(url) = url_source.url.url() else {
+        #[cfg(feature = "tracing")]
+        tracing::warn!("Skipping @font-face source with unresolvable url");
+        return None;
+    };
+    Some((url.as_ref().clone(), format))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_font_url_fetch(
+    tx: Sender<DocumentEvent>,
+    doc_id: usize,
+    node_id: Option<NodeId>,
+    url: Url,
+    format: FontFaceSourceFormatKeyword,
+    overrides: FontFaceOverrides,
+    network_provider: &Arc<dyn NetProvider>,
+    shell_provider: &Arc<dyn ShellProvider>,
+    abort_signal: Option<&AbortSignal>,
+) {
+    network_provider.fetch(
+        doc_id,
+        stamped_request(url, abort_signal),
+        ResourceHandler::boxed(
+            tx,
+            doc_id,
+            node_id,
+            shell_provider.clone(),
+            FontFaceHandler { format, overrides },
+        ),
+    );
+}
+
+/// Fetch the fonts of the `@font-face` rules among `rules`
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch_font_face_rules<'a>(
+    rules: impl Iterator<Item = &'a CssRule>,
+    tx: Sender<DocumentEvent>,
+    doc_id: usize,
+    node_id: Option<NodeId>,
+    network_provider: &Arc<dyn NetProvider>,
+    shell_provider: &Arc<dyn ShellProvider>,
+    read_guard: &SharedRwLockReadGuard,
+    abort_signal: Option<&AbortSignal>,
+) {
+    for plan in collect_font_face_plans(rules, read_guard) {
+        if !plan.local_names.is_empty() {
+            let _ = tx.send(DocumentEvent::ResourceLoad(ResourceLoadResponse {
+                request_id: 0,
+                node_id,
+                resolved_url: None,
+                result: Ok(Resource::LocalFont {
+                    local_names: plan.local_names,
+                    fallback_url: plan.fallback_url,
+                    overrides: plan.overrides,
+                }),
+            }));
+            shell_provider.request_redraw();
+        } else if let Some((url, format)) = plan.fallback_url {
+            dispatch_font_url_fetch(
+                tx.clone(),
+                doc_id,
+                node_id,
+                url,
+                format,
+                plan.overrides,
+                network_provider,
+                shell_provider,
+                abort_signal,
+            );
+        }
+    }
 }
 
 /// Translate stylo's `@font-face` `font-style` descriptor into the fontique

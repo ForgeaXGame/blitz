@@ -1658,17 +1658,20 @@ impl BaseDocument {
             }
         }
 
-        // Fetch @font-face fonts
-        crate::net::fetch_font_face(
-            self.tx.clone(),
-            self.id,
-            Some(node_id),
-            &stylesheet.0,
-            &self.net_provider,
-            &self.shell_provider,
-            &self.guard.read(),
-            self.abort_signal.as_ref(),
-        );
+        // Resolve `@font-face` `local(...)` sources synchronously and fetch remote URLs
+        let font_plans = {
+            let read_guard = self.guard.read();
+            crate::net::collect_font_face_plans(
+                stylesheet
+                    .0
+                    .contents
+                    .read_with(&read_guard)
+                    .rules(&read_guard)
+                    .iter(),
+                &read_guard,
+            )
+        };
+        self.process_font_face_rules(font_plans, Some(node_id));
 
         // Store data on element
         let element = &mut self.nodes[node_id].element_data_mut().unwrap();
@@ -1734,7 +1737,10 @@ impl BaseDocument {
 
         // Stylesheet/font publications belong to their source node. A late
         // response from a removed UI instance must not register old fonts or CSS.
-        if matches!(&res.result, Ok(Resource::Font(..) | Resource::Css(..)))
+        if matches!(
+            &res.result,
+            Ok(Resource::Font(..) | Resource::LocalFont { .. } | Resource::Css(..))
+        )
             && res.node_id.is_some_and(|id| {
                 self.get_node(id)
                     .is_none_or(|node| !node.flags.is_in_document())
@@ -1833,30 +1839,144 @@ impl BaseDocument {
                 self.apply_iframe_html(node_id, res.request_id, res.resolved_url, &html);
             }
             Resource::Font(bytes, overrides) => {
-                let bytes = if overrides.ascent_override.is_some()
-                    || overrides.descent_override.is_some()
-                    || overrides.line_gap_override.is_some()
+                if !self.register_font_bytes(bytes, &overrides) {
+                    self.resource_errors
+                        .push((res.resolved_url, "Invalid font data".into()));
+                }
+            }
+            Resource::LocalFont {
+                local_names,
+                fallback_url,
+                overrides,
+            } => {
+                if !self.register_local_font(&local_names, &overrides)
+                    && let Some((url, format)) = fallback_url
                 {
-                    apply_sfnt_metric_overrides(&bytes, &overrides)
-                        .map(blitz_traits::net::Bytes::from)
-                        .unwrap_or(bytes)
-                } else {
-                    bytes
-                };
-                let font = Blob::new(Arc::new(bytes));
+                    crate::net::dispatch_font_url_fetch(
+                        self.tx.clone(),
+                        self.id,
+                        res.node_id,
+                        url,
+                        format,
+                        overrides,
+                        &self.net_provider,
+                        &self.shell_provider,
+                        self.abort_signal.as_ref(),
+                    );
+                }
+            }
+            Resource::None => {
+                // Do nothing
+            }
+        }
+    }
 
-                // Build `FontInfoOverride`s from the `@font-face` descriptors
-                // captured during stylesheet parsing. When CSS declares a weight
-                // range (e.g. `font-weight: 100 599` or `100 900`), register the
-                // covered weight stops against the same zero-copy `Arc`-backed
-                // `Blob` so fontique matches every weight in `[min, max]` without
-                // truncating to the lower bound or triggering spurious faux-bold
-                // synthesis (`weight > self.weight + 200`).
-                let weight_stops = font_weight_stops(overrides.weight, overrides.weight_max);
+    /// Process extracted `@font-face` source plans on the document thread:
+    /// resolve leading `local(...)` sources synchronously against `font_ctx`
+    /// and fall back to fetching the first supported `url(...)` source if none match.
+    pub(crate) fn process_font_face_rules(
+        &mut self,
+        plans: Vec<crate::net::FontFacePlan>,
+        node_id: Option<NodeId>,
+    ) {
+        for plan in plans {
+            let resolved_local = !plan.local_names.is_empty()
+                && self.register_local_font(&plan.local_names, &plan.overrides);
+            if !resolved_local
+                && let Some((url, format)) = plan.fallback_url
+            {
+                crate::net::dispatch_font_url_fetch(
+                    self.tx.clone(),
+                    self.id,
+                    node_id,
+                    url,
+                    format,
+                    plan.overrides,
+                    &self.net_provider,
+                    &self.shell_provider,
+                    self.abort_signal.as_ref(),
+                );
+            }
+        }
+    }
 
-                // TODO: Investigate eliminating double-box
-                let mut global_font_ctx = self.font_ctx.lock().unwrap();
-                let mut any_registered = false;
+    /// Resolve the first matching `local(<name>)` candidate against the document's
+    /// `font_ctx` collection (W3C CSS Fonts 4 §4.3) and register that face under the
+    /// `@font-face` descriptors.
+    fn register_local_font(
+        &mut self,
+        local_names: &[String],
+        overrides: &crate::net::FontFaceOverrides,
+    ) -> bool {
+        let matched = {
+            let mut font_ctx = self.font_ctx.lock().unwrap();
+            find_local_font_bytes(&mut font_ctx, local_names)
+        };
+        let Some(bytes) = matched else {
+            return false;
+        };
+        self.register_font_bytes(blitz_traits::net::Bytes::from(bytes), overrides)
+    }
+
+    /// Register raw SFNT font bytes into the document's font collection (and
+    /// parallel worker thread collections when enabled), applying any CSS Fonts 5
+    /// metric overrides and `@font-face` weight-range descriptors.
+    fn register_font_bytes(
+        &mut self,
+        bytes: blitz_traits::net::Bytes,
+        overrides: &crate::net::FontFaceOverrides,
+    ) -> bool {
+        let bytes = if overrides.ascent_override.is_some()
+            || overrides.descent_override.is_some()
+            || overrides.line_gap_override.is_some()
+        {
+            apply_sfnt_metric_overrides(&bytes, overrides)
+                .map(blitz_traits::net::Bytes::from)
+                .unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        let font = Blob::new(Arc::new(bytes));
+
+        // Build `FontInfoOverride`s from the `@font-face` descriptors
+        // captured during stylesheet parsing. When CSS declares a weight
+        // range (e.g. `font-weight: 100 599` or `100 900`), register the
+        // covered weight stops against the same zero-copy `Arc`-backed
+        // `Blob` so fontique matches every weight in `[min, max]` without
+        // truncating to the lower bound or triggering spurious faux-bold
+        // synthesis (`weight > self.weight + 200`).
+        let weight_stops = font_weight_stops(overrides.weight, overrides.weight_max);
+
+        // TODO: Investigate eliminating double-box
+        let mut global_font_ctx = self.font_ctx.lock().unwrap();
+        let mut any_registered = false;
+        for &weight_override in &weight_stops {
+            let info_override = parley::fontique::FontInfoOverride {
+                family_name: overrides.family_name.as_deref(),
+                weight: weight_override,
+                style: overrides.style,
+                ..Default::default()
+            };
+            let registered = crate::register_font_with_fallback(
+                &mut global_font_ctx.collection,
+                font.clone(),
+                Some(info_override),
+            );
+            if !registered.is_empty() {
+                any_registered = true;
+            }
+        }
+        if !any_registered {
+            return false;
+        }
+
+        #[cfg(feature = "parallel-construct")]
+        {
+            rayon::broadcast(|_ctx| {
+                let mut font_ctx = self
+                    .thread_font_contexts
+                    .get_or(|| RefCell::new(Box::new(global_font_ctx.clone())))
+                    .borrow_mut();
                 for &weight_override in &weight_stops {
                     let info_override = parley::fontique::FontInfoOverride {
                         family_name: overrides.family_name.as_deref(),
@@ -1864,52 +1984,19 @@ impl BaseDocument {
                         style: overrides.style,
                         ..Default::default()
                     };
-                    let registered = crate::register_font_with_fallback(
-                        &mut global_font_ctx.collection,
+                    crate::register_font_with_fallback(
+                        &mut font_ctx.collection,
                         font.clone(),
                         Some(info_override),
                     );
-                    if !registered.is_empty() {
-                        any_registered = true;
-                    }
                 }
-                if !any_registered {
-                    self.resource_errors
-                        .push((res.resolved_url, "Invalid font data".into()));
-                    return;
-                }
-
-                #[cfg(feature = "parallel-construct")]
-                {
-                    rayon::broadcast(|_ctx| {
-                        let mut font_ctx = self
-                            .thread_font_contexts
-                            .get_or(|| RefCell::new(Box::new(global_font_ctx.clone())))
-                            .borrow_mut();
-                        for &weight_override in &weight_stops {
-                            let info_override = parley::fontique::FontInfoOverride {
-                                family_name: overrides.family_name.as_deref(),
-                                weight: weight_override,
-                                style: overrides.style,
-                                ..Default::default()
-                            };
-                            crate::register_font_with_fallback(
-                                &mut font_ctx.collection,
-                                font.clone(),
-                                Some(info_override),
-                            );
-                        }
-                    });
-                }
-                drop(global_font_ctx);
-
-                // TODO: see if we can only invalidate if resolved fonts may have changed
-                self.invalidate_inline_contexts();
-            }
-            Resource::None => {
-                // Do nothing
-            }
+            });
         }
+        drop(global_font_ctx);
+
+        // TODO: see if we can only invalidate if resolved fonts may have changed
+        self.invalidate_inline_contexts();
+        true
     }
 
     /// Cache a loaded image and apply it to all nodes waiting on it
@@ -5010,6 +5097,169 @@ fn apply_sfnt_metric_overrides(
     out[head_off + 8..head_off + 12].copy_from_slice(&adjustment.to_be_bytes());
 
     Some(out)
+}
+
+/// Normalize a font lookup name for PostScript / full-name matching by folding
+/// ASCII case and stripping spaces, hyphens, and underscores.
+fn normalize_font_lookup_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Extract a single standalone SFNT font from either a single-face SFNT buffer
+/// or an OpenType 1.9 TrueType Collection (`ttcf`) at `face_index`.
+fn extract_sfnt_face(data: &[u8], face_index: u32) -> Option<Vec<u8>> {
+    if data.len() < 12 {
+        return None;
+    }
+    if &data[0..4] != b"ttcf" {
+        return (face_index == 0).then(|| data.to_vec());
+    }
+    let num_fonts = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+    if face_index >= num_fonts {
+        return None;
+    }
+    let off_pos = 12usize.checked_add((face_index as usize).checked_mul(4)?)?;
+    if off_pos.checked_add(4)? > data.len() {
+        return None;
+    }
+    let dir_off = u32::from_be_bytes(data[off_pos..off_pos + 4].try_into().ok()?) as usize;
+    if dir_off.checked_add(12)? > data.len() {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([data[dir_off + 4], data[dir_off + 5]]) as usize;
+    let records_end = dir_off
+        .checked_add(12)?
+        .checked_add(num_tables.checked_mul(16)?)?;
+    if records_end > data.len() {
+        return None;
+    }
+
+    let header_len = 12 + num_tables * 16;
+    let mut total_size = header_len;
+    let mut tables = Vec::with_capacity(num_tables);
+    for j in 0..num_tables {
+        let rec = dir_off + 12 + j * 16;
+        let src_off = u32::from_be_bytes(data[rec + 8..rec + 12].try_into().ok()?) as usize;
+        let src_len = u32::from_be_bytes(data[rec + 12..rec + 16].try_into().ok()?) as usize;
+        let src_end = src_off.checked_add(src_len)?;
+        if src_end > data.len() {
+            return None;
+        }
+        let padded = (src_len + 3) & !3;
+        total_size = total_size.checked_add(padded)?;
+        tables.push((rec, src_off, src_len));
+    }
+
+    let mut out = Vec::with_capacity(total_size);
+    out.extend_from_slice(&data[dir_off..dir_off + 12]);
+    out.resize(header_len, 0);
+
+    for (j, (rec, src_off, src_len)) in tables.into_iter().enumerate() {
+        let dst_off = out.len() as u32;
+        let dst_rec = 12 + j * 16;
+        out[dst_rec..dst_rec + 8].copy_from_slice(&data[rec..rec + 8]);
+        out[dst_rec + 8..dst_rec + 12].copy_from_slice(&dst_off.to_be_bytes());
+        out[dst_rec + 12..dst_rec + 16].copy_from_slice(&(src_len as u32).to_be_bytes());
+        out.extend_from_slice(&data[src_off..src_off + src_len]);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    Some(out)
+}
+
+/// Resolve the first matching `@font-face` `src: local(<name>)` candidate
+/// (W3C CSS Fonts 4 §4.3) from `font_ctx` by matching OpenType `FULL_NAME` or
+/// `POSTSCRIPT_NAME` (plus regular-face `FAMILY_NAME` fallback) within candidate
+/// families whose names match or prefix the requested local face name.
+fn find_local_font_bytes(
+    font_ctx: &mut parley::FontContext,
+    local_names: &[String],
+) -> Option<Vec<u8>> {
+    use skrifa::MetadataProvider as _;
+    use skrifa::string::StringId;
+
+    for raw_name in local_names {
+        let query = raw_name.trim();
+        if query.is_empty() {
+            continue;
+        }
+        let query_norm = normalize_font_lookup_name(query);
+        if query_norm.is_empty() {
+            continue;
+        }
+
+        // Collect candidate family IDs without scanning every font file on disk:
+        // exact family match first, then families whose name (or normalized name)
+        // is a prefix of the requested full/PostScript name (e.g. "PingFang SC" ->
+        // "PingFang SC Semibold" / "PingFangSC-Semibold").
+        let mut candidates = Vec::new();
+        if let Some(exact_id) = font_ctx.collection.family_id(query) {
+            candidates.push(exact_id);
+        }
+        let matching_prefix_names: Vec<String> = font_ctx
+            .collection
+            .family_names()
+            .filter(|fam| {
+                let fam_norm = normalize_font_lookup_name(fam);
+                !fam_norm.is_empty()
+                    && (query_norm.starts_with(&fam_norm) || fam_norm.starts_with(&query_norm))
+            })
+            .map(str::to_string)
+            .collect();
+        for fam in matching_prefix_names {
+            if let Some(fid) = font_ctx.collection.family_id(&fam)
+                && !candidates.contains(&fid)
+            {
+                candidates.push(fid);
+            }
+        }
+
+        for fid in candidates {
+            let Some(family) = font_ctx.collection.family(fid) else {
+                continue;
+            };
+            let single_face = family.fonts().len() == 1;
+            let mut family_fallback: Option<Vec<u8>> = None;
+            for font_info in family.fonts() {
+                let Some(blob) = font_info.load(Some(&mut font_ctx.source_cache)) else {
+                    continue;
+                };
+                let Ok(font_ref) = skrifa::FontRef::from_index(blob.as_ref(), font_info.index())
+                else {
+                    continue;
+                };
+                let matches_id = |id: StringId| -> bool {
+                    font_ref.localized_strings(id).any(|s| {
+                        let s_str: String = s.chars().collect();
+                        s_str.eq_ignore_ascii_case(query)
+                            || normalize_font_lookup_name(&s_str) == query_norm
+                    })
+                };
+                if matches_id(StringId::FULL_NAME) || matches_id(StringId::POSTSCRIPT_NAME) {
+                    if let Some(bytes) = extract_sfnt_face(blob.as_ref(), font_info.index()) {
+                        return Some(bytes);
+                    }
+                } else if family_fallback.is_none()
+                    && (single_face
+                        || (font_info.style() == parley::fontique::FontStyle::Normal
+                            && (font_info.weight().value() - 400.0).abs() < 1.0))
+                    && (matches_id(StringId::FAMILY_NAME)
+                        || matches_id(StringId::TYPOGRAPHIC_FAMILY_NAME)
+                        || family.name().eq_ignore_ascii_case(query))
+                {
+                    family_fallback = extract_sfnt_face(blob.as_ref(), font_info.index());
+                }
+            }
+            if let Some(bytes) = family_fallback {
+                return Some(bytes);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
