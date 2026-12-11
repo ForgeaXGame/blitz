@@ -133,7 +133,7 @@ pub struct Node {
     pub(crate) geometry_version: u64,
     /// Cached `(layout_sig, transformed_overflow_in_parent)` for O(1) undamaged subtree
     /// skipping inside `BaseDocument::resolve_transforms`.
-    pub(crate) cached_transform_overflow: Option<(u64, KurboRect)>,
+    pub(crate) cached_transform_overflow: Option<(u64, KurboRect, bool)>,
     /// Cached signature of `(placer_wm, placer_size, parent_pos, rounded_parent_pos, unrounded, paint_version)`
     /// for O(1) undamaged subtree skipping inside `physicalise_and_round_layout`.
     pub(crate) cached_round_sig: Option<u64>,
