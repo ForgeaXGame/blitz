@@ -151,9 +151,7 @@ input[type="button"] {
     color: light-dark(black, white);
     background-color: light-dark(#EFEFEF, #3B3B3B);
     text-align: center;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+    display: inline-block;
 }
 
 input:disabled,

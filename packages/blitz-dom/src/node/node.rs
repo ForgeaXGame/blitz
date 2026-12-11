@@ -1190,6 +1190,9 @@ impl Node {
             if crate::layout::replaced::is_replaced_element(&el.name.local) {
                 flags |= stylo_taffy::StyleFlags::IS_REPLACED;
             }
+            if el.name.local == local_name!("button") || el.is_button_input() {
+                flags |= stylo_taffy::StyleFlags::IS_BUTTON;
+            }
         }
 
         #[cfg(feature = "writing-mode")]
