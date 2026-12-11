@@ -1947,6 +1947,8 @@ impl ElementCx<'_, '_> {
             };
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+            let layout_scale = f64::from(text_layout.layout.scale()).max(1e-6);
+            let layout_transform = transform * Affine::scale(self.scale / layout_scale);
 
             // Render inline element backgrounds (e.g. `<span style="background: ...">`)
             // behind the text and selection highlight.
@@ -1954,7 +1956,7 @@ impl ElementCx<'_, '_> {
                 scene,
                 text_layout.layout.lines(),
                 self.context.dom,
-                transform,
+                layout_transform,
                 self.node.id,
             );
 
@@ -1963,7 +1965,7 @@ impl ElementCx<'_, '_> {
                 crate::text::draw_text_selection(
                     scene,
                     &text_layout.layout,
-                    transform,
+                    layout_transform,
                     sel_start,
                     sel_end,
                 );
@@ -1977,6 +1979,7 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 self.scale,
+                layout_scale,
                 self.node.id,
                 &mut draw_text_context,
             );
@@ -2097,13 +2100,15 @@ impl ElementCx<'_, '_> {
 
             // Render text
             if !is_empty {
+                let editor_layout = input_data.editor.try_layout().unwrap();
                 let mut draw_text_context = self.context.draw_text_context.borrow_mut();
                 crate::text::stroke_text(
                     scene,
-                    input_data.editor.try_layout().unwrap().lines(),
+                    editor_layout.lines(),
                     self.context.dom,
                     transform,
                     self.scale,
+                    f64::from(editor_layout.scale()),
                     self.node.id,
                     &mut draw_text_context,
                 );
@@ -2118,7 +2123,7 @@ impl ElementCx<'_, '_> {
                             let parley::PositionedLayoutItem::GlyphRun(glyphs) = item else { continue; };
                             let run = glyphs.run();
                             scene.draw_glyphs(
-                                run.font(), run.font_size(), true,
+                                run.font(), run.font_size(), crate::text::should_hint_glyphs(Vec2::ZERO),
                                 bytemuck::cast_slice(run.normalized_coords()), Vec2::ZERO,
                                 Fill::NonZero, &anyrender::Paint::from(Color::WHITE), 1.0,
                                 transform, None,
@@ -2161,9 +2166,8 @@ impl ElementCx<'_, '_> {
                 .as_ref()
                 .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?)))
             {
-                (first_text_line.metrics().baseline
-                    - layout.lines().next().unwrap().metrics().baseline)
-                    / layout.scale()
+                first_text_line.metrics().baseline / text_layout.layout.scale()
+                    - layout.lines().next().unwrap().metrics().baseline / layout.scale()
                     + text_layout.block_offset
             } else {
                 0.0
@@ -2184,6 +2188,7 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 self.scale,
+                f64::from(layout.scale()),
                 self.node.id,
                 &mut draw_text_context,
             );
