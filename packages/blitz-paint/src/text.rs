@@ -602,12 +602,17 @@ pub(crate) fn stroke_text<'a>(
     doc: &BaseDocument,
     transform: Affine,
     scale: f64,
+    layout_scale: f64,
     inline_root_id: NodeId,
     context: &mut DrawTextContext,
 ) {
+    let layout_to_device = scale / layout_scale.max(1e-6);
+    let layout_to_device_f32 = layout_to_device as f32;
+
     // Shadows inherit with the run's computed style. Paint every shadow before
     // the foreground glyphs (including later runs/lines), with the first CSS
-    // shadow on top. Offsets/blur are CSS pixels; Parley's positions are scaled.
+    // shadow on top. Offsets/blur are CSS pixels; Parley's positions are in
+    // `layout_scale` units and scaled into device pixels via `layout_to_device`.
     let shadow_count = lines
         .clone()
         .flat_map(|line| line.items())
@@ -642,7 +647,7 @@ pub(crate) fn stroke_text<'a>(
                     .resolve_to_absolute(&styles.clone_color())
                     .as_color_color();
                 let run = glyph_run.run();
-                let font_size = run.font_size();
+                let font_size = run.font_size() * layout_to_device_f32;
                 let metrics = run.font_metrics();
                 let shadow_transform = transform
                     * Affine::translate((
@@ -655,10 +660,10 @@ pub(crate) fn stroke_text<'a>(
                     let filter = Filter::single(FilterEffect::blur(sigma as f32));
                     let outset = f64::from(font_size) + sigma * 3.0;
                     let clip = Rect::new(
-                        f64::from(glyph_run.offset()) - outset,
-                        f64::from(glyph_run.baseline() - metrics.ascent) - outset,
-                        f64::from(glyph_run.offset() + glyph_run.advance()) + outset,
-                        f64::from(glyph_run.baseline() + metrics.descent) + outset,
+                        f64::from(glyph_run.offset()) * layout_to_device - outset,
+                        f64::from(glyph_run.baseline() - metrics.ascent) * layout_to_device - outset,
+                        f64::from(glyph_run.offset() + glyph_run.advance()) * layout_to_device + outset,
+                        f64::from(glyph_run.baseline() + metrics.descent) * layout_to_device + outset,
                     );
                     scene.push_layer(
                         Fill::NonZero,
@@ -692,8 +697,8 @@ pub(crate) fn stroke_text<'a>(
                         glyph_xform,
                         glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
                             id: glyph.id as _,
-                            x: glyph.x,
-                            y: glyph.y,
+                            x: glyph.x * layout_to_device_f32,
+                            y: glyph.y * layout_to_device_f32,
                         }),
                     );
                 }
@@ -710,8 +715,8 @@ pub(crate) fn stroke_text<'a>(
                     glyph_xform,
                     glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
                         id: glyph.id as _,
-                        x: glyph.x,
-                        y: glyph.y,
+                        x: glyph.x * layout_to_device_f32,
+                        y: glyph.y * layout_to_device_f32,
                     }),
                 );
                 if sigma > 0.0 {
@@ -748,7 +753,7 @@ pub(crate) fn stroke_text<'a>(
             if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
                 let run = glyph_run.run();
                 let font = run.font();
-                let font_size = run.font_size();
+                let font_size = run.font_size() * layout_to_device_f32;
                 let metrics = run.font_metrics();
                 let style = glyph_run.style();
                 let synthesis = run.synthesis();
@@ -835,8 +840,8 @@ pub(crate) fn stroke_text<'a>(
                         glyph_xform,
                         glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
                             id: glyph.id as _,
-                            x: glyph.x,
-                            y: glyph.y,
+                            x: glyph.x * layout_to_device_f32,
+                            y: glyph.y * layout_to_device_f32,
                         }),
                     );
                 }
@@ -846,19 +851,19 @@ pub(crate) fn stroke_text<'a>(
                 // walked (see `flush_line_decorations`), so mixed font sizes within a box
                 // produce a single straight line rather than one stepped segment per run.
                 let geometry = DecorationRunGeometry {
-                    baseline: glyph_run.baseline(),
-                    ascent: metrics.ascent,
-                    descent: metrics.descent,
-                    underline_offset: metrics.underline_offset,
-                    underline_size: metrics.underline_size,
-                    strikethrough_size: metrics.strikethrough_size,
+                    baseline: glyph_run.baseline() * layout_to_device_f32,
+                    ascent: metrics.ascent * layout_to_device_f32,
+                    descent: metrics.descent * layout_to_device_f32,
+                    underline_offset: metrics.underline_offset * layout_to_device_f32,
+                    underline_size: metrics.underline_size * layout_to_device_f32,
+                    strikethrough_size: metrics.strikethrough_size * layout_to_device_f32,
                     font: font.clone(),
                     font_size,
                     css_font_size,
                 };
                 let run_node_id = style.brush.id;
-                let run_x0 = glyph_run.offset() as f64;
-                let run_x1 = run_x0 + glyph_run.advance() as f64;
+                let run_x0 = glyph_run.offset() as f64 * layout_to_device;
+                let run_x1 = run_x0 + glyph_run.advance() as f64 * layout_to_device;
 
                 for entry in stack.iter() {
                     if entry.decoration.is_none() {
@@ -900,7 +905,7 @@ pub(crate) fn stroke_text<'a>(
             deco_boxes,
             win_ascent_ratios,
             inline_root_id,
-            line.metrics().baseline,
+            line.metrics().baseline * layout_to_device_f32,
         );
     }
 }
