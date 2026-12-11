@@ -46,12 +46,18 @@ pub(crate) fn stamped_request(url: Url, signal: Option<&AbortSignal>) -> Request
 pub struct FontFaceOverrides {
     /// `font-family` descriptor (the alias the rest of the stylesheet uses).
     pub family_name: Option<String>,
-    /// `font-weight` descriptor as a single CSS weight (100–900). Stylo
-    /// parses this as a range; we record the lower bound, which equals the
-    /// upper bound in the common single-value case.
+    /// Lower bound of the declared CSS font weight.
     pub weight: Option<f32>,
+    /// Upper bound when the descriptor declares a range.
+    pub weight_max: Option<f32>,
     /// `font-style` descriptor mapped to fontique's `FontStyle`.
     pub style: Option<parley::fontique::FontStyle>,
+    /// `ascent-override` descriptor as a fraction of font-size (CSS Fonts 5 §4.11; e.g. `92.77%` -> `0.9277`).
+    pub ascent_override: Option<f32>,
+    /// `descent-override` descriptor as a fraction of font-size (CSS Fonts 5 §4.11; e.g. `24.41%` -> `0.2441`).
+    pub descent_override: Option<f32>,
+    /// `line-gap-override` descriptor as a fraction of font-size (CSS Fonts 5 §4.11; e.g. `0%` -> `0.0`).
+    pub line_gap_override: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -424,13 +430,33 @@ pub(crate) fn fetch_font_face_rules<'a>(
                 // Capture the @font-face descriptors so parley can register
                 // the font under the CSS-declared family name (and weight /
                 // style) rather than whatever metadata the TTF reports.
+                let (weight, weight_max) = descriptor
+                    .font_weight
+                    .as_ref()
+                    .and_then(|range| {
+                        let min = range.0.compute().map(|w| w.value())?;
+                        let max = range
+                            .1
+                            .compute()
+                            .map(|w| w.value())
+                            .filter(|&hi| hi > min);
+                        Some((Some(min), max))
+                    })
+                    .unwrap_or((None, None));
+                let parse_metric_override =
+                    |m: Option<&style::values::specified::font::MetricsOverride>| {
+                        m.and_then(|v| v.compute())
+                            .map(|p| p.0)
+                            .filter(|&v| v.is_finite() && v >= 0.0)
+                    };
                 let overrides = FontFaceOverrides {
                     family_name: Some(family.name.to_string()),
-                    weight: descriptor
-                        .font_weight
-                        .as_ref()
-                        .and_then(|range| range.0.compute().map(|w| w.value())),
+                    weight,
+                    weight_max,
                     style: descriptor.font_style.as_ref().map(stylo_to_fontique_style),
+                    ascent_override: parse_metric_override(descriptor.ascent_override.as_ref()),
+                    descent_override: parse_metric_override(descriptor.descent_override.as_ref()),
+                    line_gap_override: parse_metric_override(descriptor.line_gap_override.as_ref()),
                 };
                 Some((src, overrides))
             }

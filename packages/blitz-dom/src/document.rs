@@ -1693,29 +1693,47 @@ impl BaseDocument {
                 self.apply_iframe_html(node_id, res.request_id, res.resolved_url, &html);
             }
             Resource::Font(bytes, overrides) => {
+                let bytes = if overrides.ascent_override.is_some()
+                    || overrides.descent_override.is_some()
+                    || overrides.line_gap_override.is_some()
+                {
+                    apply_sfnt_metric_overrides(&bytes, &overrides)
+                        .map(blitz_traits::net::Bytes::from)
+                        .unwrap_or(bytes)
+                } else {
+                    bytes
+                };
                 let font = Blob::new(Arc::new(bytes));
 
-                // Build a `FontInfoOverride` from the `@font-face` descriptors
-                // captured during stylesheet parsing. Without this, parley
-                // reads the family name from the TTF's own metadata, which
-                // means CSS `font-family: 'Avenir Book'` won't match a font
-                // file that internally identifies as `Avenir 45 Book`.
-                let weight_override = overrides.weight.map(parley::fontique::FontWeight::new);
-                let info_override = parley::fontique::FontInfoOverride {
-                    family_name: overrides.family_name.as_deref(),
-                    weight: weight_override,
-                    style: overrides.style,
-                    ..Default::default()
-                };
+                // Build `FontInfoOverride`s from the `@font-face` descriptors
+                // captured during stylesheet parsing. When CSS declares a weight
+                // range (e.g. `font-weight: 100 599` or `100 900`), register the
+                // covered weight stops against the same zero-copy `Arc`-backed
+                // `Blob` so fontique matches every weight in `[min, max]` without
+                // truncating to the lower bound or triggering spurious faux-bold
+                // synthesis (`weight > self.weight + 200`).
+                let weight_stops = font_weight_stops(overrides.weight, overrides.weight_max);
 
                 // TODO: Investigate eliminating double-box
                 let mut global_font_ctx = self.font_ctx.lock().unwrap();
-                let registered = crate::register_font_with_fallback(
-                    &mut global_font_ctx.collection,
-                    font.clone(),
-                    Some(info_override),
-                );
-                if registered.is_empty() {
+                let mut any_registered = false;
+                for &weight_override in &weight_stops {
+                    let info_override = parley::fontique::FontInfoOverride {
+                        family_name: overrides.family_name.as_deref(),
+                        weight: weight_override,
+                        style: overrides.style,
+                        ..Default::default()
+                    };
+                    let registered = crate::register_font_with_fallback(
+                        &mut global_font_ctx.collection,
+                        font.clone(),
+                        Some(info_override),
+                    );
+                    if !registered.is_empty() {
+                        any_registered = true;
+                    }
+                }
+                if !any_registered {
                     self.resource_errors
                         .push((res.resolved_url, "Invalid font data".into()));
                     return;
@@ -1728,11 +1746,19 @@ impl BaseDocument {
                             .thread_font_contexts
                             .get_or(|| RefCell::new(Box::new(global_font_ctx.clone())))
                             .borrow_mut();
-                        crate::register_font_with_fallback(
-                            &mut font_ctx.collection,
-                            font.clone(),
-                            Some(info_override),
-                        );
+                        for &weight_override in &weight_stops {
+                            let info_override = parley::fontique::FontInfoOverride {
+                                family_name: overrides.family_name.as_deref(),
+                                weight: weight_override,
+                                style: overrides.style,
+                                ..Default::default()
+                            };
+                            crate::register_font_with_fallback(
+                                &mut font_ctx.collection,
+                                font.clone(),
+                                Some(info_override),
+                            );
+                        }
                     });
                 }
                 drop(global_font_ctx);
@@ -4598,6 +4624,157 @@ mod hover_invalidation_tests {
     }
 }
 
+/// Expand a CSS `@font-face` `font-weight` descriptor (`weight`, optional
+/// `weight_max`) into the `FontWeight` stops to register with `fontique`.
+///
+/// For a single weight (`weight_max` is `None` or `<= min`), returns that
+/// single stop. For a range (`min < max`), returns `min`, every standard CSS
+/// 100-step weight strictly inside `(min, max)`, and `max`, so `fontique`
+/// matches every requested weight in `[min, max]` without truncating to `min`
+/// or spuriously synthesizing faux-bold (`requested > face.weight + 200`).
+fn font_weight_stops(
+    weight: Option<f32>,
+    weight_max: Option<f32>,
+) -> Vec<Option<parley::fontique::FontWeight>> {
+    let Some(min) = weight else {
+        return vec![None];
+    };
+    let max = weight_max.unwrap_or(min).max(min);
+    if (max - min).abs() < f32::EPSILON {
+        return vec![Some(parley::fontique::FontWeight::new(min))];
+    }
+    let mut stops = Vec::with_capacity(11);
+    stops.push(Some(parley::fontique::FontWeight::new(min)));
+    for step in [100.0_f32, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0] {
+        if step > min + f32::EPSILON && step < max - f32::EPSILON {
+            stops.push(Some(parley::fontique::FontWeight::new(step)));
+        }
+    }
+    stops.push(Some(parley::fontique::FontWeight::new(max)));
+    stops
+}
+
+/// Apply W3C CSS Fonts Level 5 §4.11 `@font-face` metric overrides
+/// (`ascent-override`, `descent-override`, `line-gap-override`) directly to
+/// an OpenType/TrueType SFNT font's `hhea` and `OS/2` tables so every
+/// downstream text/metrics consumer (Parley, Swash, Skrifa, Fontique)
+/// computes identical line-box metrics to CSS browsers.
+fn apply_sfnt_metric_overrides(
+    bytes: &[u8],
+    overrides: &crate::net::FontFaceOverrides,
+) -> Option<Vec<u8>> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let sfnt_tag = &bytes[0..4];
+    if !matches!(sfnt_tag, b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1") {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let dir_end = 12usize.checked_add(num_tables.checked_mul(16)?)?;
+    if dir_end > bytes.len() {
+        return None;
+    }
+
+    let mut head_loc: Option<(usize, usize, usize)> = None;
+    let mut hhea_loc: Option<(usize, usize, usize)> = None;
+    let mut os2_loc: Option<(usize, usize, usize)> = None;
+
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag = &bytes[rec..rec + 4];
+        let offset = u32::from_be_bytes(bytes[rec + 8..rec + 12].try_into().ok()?) as usize;
+        let length = u32::from_be_bytes(bytes[rec + 12..rec + 16].try_into().ok()?) as usize;
+        let end = offset.checked_add(length)?;
+        if end > bytes.len() {
+            return None;
+        }
+        match tag {
+            b"head" if length >= 54 => head_loc = Some((rec, offset, length)),
+            b"hhea" if length >= 36 => hhea_loc = Some((rec, offset, length)),
+            b"OS/2" if length >= 78 => os2_loc = Some((rec, offset, length)),
+            _ => {}
+        }
+    }
+
+    let (head_rec, head_off, head_len) = head_loc?;
+    let upem = u16::from_be_bytes([bytes[head_off + 18], bytes[head_off + 19]]);
+    if !(16..=16384).contains(&upem) {
+        return None;
+    }
+    if hhea_loc.is_none() && os2_loc.is_none() {
+        return None;
+    }
+
+    let scale_i16 = |pct: f32| -> i16 {
+        (pct * f32::from(upem))
+            .round()
+            .clamp(0.0, f32::from(i16::MAX)) as i16
+    };
+    let ascent = overrides.ascent_override.map(scale_i16);
+    let descent_mag = overrides.descent_override.map(scale_i16);
+    let line_gap = overrides.line_gap_override.map(scale_i16);
+
+    let mut out = bytes.to_vec();
+
+    let sfnt_checksum = |slice: &[u8]| -> u32 {
+        let mut sum = 0u32;
+        let mut chunks = slice.chunks_exact(4);
+        for c in &mut chunks {
+            sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 4];
+            tail[..rem.len()].copy_from_slice(rem);
+            sum = sum.wrapping_add(u32::from_be_bytes(tail));
+        }
+        sum
+    };
+
+    if let Some((rec, off, len)) = hhea_loc {
+        if let Some(a) = ascent {
+            out[off + 4..off + 6].copy_from_slice(&a.to_be_bytes());
+        }
+        if let Some(d) = descent_mag {
+            out[off + 6..off + 8].copy_from_slice(&(-d).to_be_bytes());
+        }
+        if let Some(g) = line_gap {
+            out[off + 8..off + 10].copy_from_slice(&g.to_be_bytes());
+        }
+        let csum = sfnt_checksum(&out[off..off + len]);
+        out[rec + 4..rec + 8].copy_from_slice(&csum.to_be_bytes());
+    }
+
+    if let Some((rec, off, len)) = os2_loc {
+        if let Some(a) = ascent {
+            out[off + 68..off + 70].copy_from_slice(&a.to_be_bytes());
+            out[off + 74..off + 76].copy_from_slice(&(a.max(0) as u16).to_be_bytes());
+        }
+        if let Some(d) = descent_mag {
+            out[off + 70..off + 72].copy_from_slice(&(-d).to_be_bytes());
+            out[off + 76..off + 78].copy_from_slice(&(d.max(0) as u16).to_be_bytes());
+        }
+        if let Some(g) = line_gap {
+            out[off + 72..off + 74].copy_from_slice(&g.to_be_bytes());
+        }
+        let csum = sfnt_checksum(&out[off..off + len]);
+        out[rec + 4..rec + 8].copy_from_slice(&csum.to_be_bytes());
+    }
+
+    // Recompute `head` table checksum (with `checkSumAdjustment` zeroed) and the
+    // whole-font `head.checkSumAdjustment` per OpenType 1.9 so strict font loaders
+    // accept the patched SFNT container.
+    out[head_off + 8..head_off + 12].copy_from_slice(&0u32.to_be_bytes());
+    let head_csum = sfnt_checksum(&out[head_off..head_off + head_len]);
+    out[head_rec + 4..head_rec + 8].copy_from_slice(&head_csum.to_be_bytes());
+    let whole_csum = sfnt_checksum(&out);
+    let adjustment = 0xB1B0_AFBAu32.wrapping_sub(whole_csum);
+    out[head_off + 8..head_off + 12].copy_from_slice(&adjustment.to_be_bytes());
+
+    Some(out)
+}
+
 #[cfg(test)]
 mod font_face_override_tests {
     use super::*;
@@ -4660,6 +4837,7 @@ mod font_face_override_tests {
                     family_name: Some(String::from(ALIAS)),
                     weight: Some(800.0),
                     style: Some(parley::fontique::FontStyle::Italic),
+                    ..Default::default()
                 },
             )),
         };
