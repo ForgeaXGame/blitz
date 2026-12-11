@@ -582,12 +582,31 @@ fn flush_line_decorations(
     }
 }
 
+/// Whether glyph outlines should undergo TrueType/auto grid-fitting during rasterization.
+///
+/// Unhinted outlines preserve true cap heights and optical overshoots matching Parley's
+/// unhinted layout metrics and modern HiDPI / game UI engines (CoreText, Skia, Flutter).
+/// Synthetic emboldening (`embolden != 0`) keeps pixel-space rasterization (`hint = true`)
+/// because `glifo 0.4` expands unhinted outlines in `upem` cache space rather than device pixels.
+#[inline]
+pub(crate) fn should_hint_glyphs(embolden: kurbo::Vec2) -> bool {
+    embolden != kurbo::Vec2::ZERO
+}
+
 fn glyph_embolden(font_size: f32, scale: f64, synthesize_bold: bool) -> kurbo::Vec2 {
     // Parley resolves real weight faces/axes first. Its synthesis request is
     // used only when the prepared font has no matching bold face.
     if synthesize_bold {
-        let radius = f64::from(font_size) * 0.025;
-        kurbo::Vec2::new(radius, radius)
+        // Match Skia's SkScalerContext::computeFakeBoldScale: total horizontal stroke
+        // expansion interpolates linearly from 1/24 (<= 9 CSS px) to 1/32 (>= 36 CSS px).
+        // `kurbo::expand_path` offsets each side by `amount`, so per-side radius is half
+        // of total expansion, with gentler vertical expansion to preserve cap height.
+        let css_size = (f64::from(font_size) / scale.max(1e-3)).clamp(9.0, 36.0);
+        let t = (css_size - 9.0) / (36.0 - 9.0);
+        let total_factor = (1.0 / 24.0) + ((1.0 / 32.0) - (1.0 / 24.0)) * t;
+        let rx = f64::from(font_size) * total_factor * 0.5;
+        let ry = rx * 0.5;
+        kurbo::Vec2::new(rx, ry)
     } else if FONT_EMBOLDEN_ENABLED {
         let fs = f64::from(font_size) / scale;
         kurbo::Vec2::new((0.015125 * fs).min(0.3), (0.0121 * fs).min(0.3))
@@ -602,12 +621,17 @@ pub(crate) fn stroke_text<'a>(
     doc: &BaseDocument,
     transform: Affine,
     scale: f64,
+    layout_scale: f64,
     inline_root_id: NodeId,
     context: &mut DrawTextContext,
 ) {
+    let layout_to_device = scale / layout_scale.max(1e-6);
+    let layout_to_device_f32 = layout_to_device as f32;
+
     // Shadows inherit with the run's computed style. Paint every shadow before
     // the foreground glyphs (including later runs/lines), with the first CSS
-    // shadow on top. Offsets/blur are CSS pixels; Parley's positions are scaled.
+    // shadow on top. Offsets/blur are CSS pixels; Parley's positions are in
+    // `layout_scale` units and scaled into device pixels via `layout_to_device`.
     let shadow_count = lines
         .clone()
         .flat_map(|line| line.items())
@@ -642,7 +666,7 @@ pub(crate) fn stroke_text<'a>(
                     .resolve_to_absolute(&styles.clone_color())
                     .as_color_color();
                 let run = glyph_run.run();
-                let font_size = run.font_size();
+                let font_size = run.font_size() * layout_to_device_f32;
                 let metrics = run.font_metrics();
                 let shadow_transform = transform
                     * Affine::translate((
@@ -655,10 +679,10 @@ pub(crate) fn stroke_text<'a>(
                     let filter = Filter::single(FilterEffect::blur(sigma as f32));
                     let outset = f64::from(font_size) + sigma * 3.0;
                     let clip = Rect::new(
-                        f64::from(glyph_run.offset()) - outset,
-                        f64::from(glyph_run.baseline() - metrics.ascent) - outset,
-                        f64::from(glyph_run.offset() + glyph_run.advance()) + outset,
-                        f64::from(glyph_run.baseline() + metrics.descent) + outset,
+                        f64::from(glyph_run.offset()) * layout_to_device - outset,
+                        f64::from(glyph_run.baseline() - metrics.ascent) * layout_to_device - outset,
+                        f64::from(glyph_run.offset() + glyph_run.advance()) * layout_to_device + outset,
+                        f64::from(glyph_run.baseline() + metrics.descent) * layout_to_device + outset,
                     );
                     scene.push_layer(
                         Fill::NonZero,
@@ -682,7 +706,7 @@ pub(crate) fn stroke_text<'a>(
                     scene.draw_glyphs(
                         run.font(),
                         font_size,
-                        !FONT_EMBOLDEN_ENABLED,
+                        should_hint_glyphs(embolden),
                         bytemuck::cast_slice(run.normalized_coords()),
                         embolden,
                         &stroke,
@@ -692,15 +716,15 @@ pub(crate) fn stroke_text<'a>(
                         glyph_xform,
                         glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
                             id: glyph.id as _,
-                            x: glyph.x,
-                            y: glyph.y,
+                            x: glyph.x * layout_to_device_f32,
+                            y: glyph.y * layout_to_device_f32,
                         }),
                     );
                 }
                 scene.draw_glyphs(
                     run.font(),
                     font_size,
-                    !FONT_EMBOLDEN_ENABLED,
+                    should_hint_glyphs(embolden),
                     bytemuck::cast_slice(run.normalized_coords()),
                     embolden,
                     Fill::NonZero,
@@ -710,8 +734,8 @@ pub(crate) fn stroke_text<'a>(
                     glyph_xform,
                     glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
                         id: glyph.id as _,
-                        x: glyph.x,
-                        y: glyph.y,
+                        x: glyph.x * layout_to_device_f32,
+                        y: glyph.y * layout_to_device_f32,
                     }),
                 );
                 if sigma > 0.0 {
@@ -748,7 +772,7 @@ pub(crate) fn stroke_text<'a>(
             if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
                 let run = glyph_run.run();
                 let font = run.font();
-                let font_size = run.font_size();
+                let font_size = run.font_size() * layout_to_device_f32;
                 let metrics = run.font_metrics();
                 let style = glyph_run.style();
                 let synthesis = run.synthesis();
@@ -825,7 +849,7 @@ pub(crate) fn stroke_text<'a>(
                     scene.draw_glyphs(
                         font,
                         font_size,
-                        !FONT_EMBOLDEN_ENABLED,
+                        should_hint_glyphs(embolden),
                         normalized_coords,
                         embolden,
                         paint_style,
@@ -835,8 +859,8 @@ pub(crate) fn stroke_text<'a>(
                         glyph_xform,
                         glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
                             id: glyph.id as _,
-                            x: glyph.x,
-                            y: glyph.y,
+                            x: glyph.x * layout_to_device_f32,
+                            y: glyph.y * layout_to_device_f32,
                         }),
                     );
                 }
@@ -846,19 +870,19 @@ pub(crate) fn stroke_text<'a>(
                 // walked (see `flush_line_decorations`), so mixed font sizes within a box
                 // produce a single straight line rather than one stepped segment per run.
                 let geometry = DecorationRunGeometry {
-                    baseline: glyph_run.baseline(),
-                    ascent: metrics.ascent,
-                    descent: metrics.descent,
-                    underline_offset: metrics.underline_offset,
-                    underline_size: metrics.underline_size,
-                    strikethrough_size: metrics.strikethrough_size,
+                    baseline: glyph_run.baseline() * layout_to_device_f32,
+                    ascent: metrics.ascent * layout_to_device_f32,
+                    descent: metrics.descent * layout_to_device_f32,
+                    underline_offset: metrics.underline_offset * layout_to_device_f32,
+                    underline_size: metrics.underline_size * layout_to_device_f32,
+                    strikethrough_size: metrics.strikethrough_size * layout_to_device_f32,
                     font: font.clone(),
                     font_size,
                     css_font_size,
                 };
                 let run_node_id = style.brush.id;
-                let run_x0 = glyph_run.offset() as f64;
-                let run_x1 = run_x0 + glyph_run.advance() as f64;
+                let run_x0 = glyph_run.offset() as f64 * layout_to_device;
+                let run_x1 = run_x0 + glyph_run.advance() as f64 * layout_to_device;
 
                 for entry in stack.iter() {
                     if entry.decoration.is_none() {
@@ -900,7 +924,7 @@ pub(crate) fn stroke_text<'a>(
             deco_boxes,
             win_ascent_ratios,
             inline_root_id,
-            line.metrics().baseline,
+            line.metrics().baseline * layout_to_device_f32,
         );
     }
 }

@@ -134,6 +134,7 @@ impl ElementCx<'_, '_> {
                     self.context.dom,
                     self.transform * position,
                     self.scale,
+                    f64::from(layout.scale()),
                     self.node.id,
                     &mut self.context.draw_text_context.borrow_mut(),
                 );
@@ -483,7 +484,7 @@ impl super::BlitzDomPainter<'_, '_> {
                 scene.draw_glyphs(
                     run.font(),
                     run.font_size(),
-                    true,
+                    crate::text::should_hint_glyphs(Vec2::ZERO),
                     bytemuck::cast_slice(run.normalized_coords()),
                     Vec2::ZERO,
                     Fill::NonZero,
@@ -573,6 +574,7 @@ impl super::BlitzDomPainter<'_, '_> {
                                 / 2.0,
                         )),
                     self.scale,
+                    f64::from(layout.scale()),
                     id,
                     &mut self.draw_text_context.borrow_mut(),
                 );
