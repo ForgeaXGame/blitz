@@ -1178,7 +1178,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         };
         let is_image = node
             .element_data()
-            .is_some_and(|e| e.raster_image_data().is_some() || e.canvas_data().is_some_and(|c| c.texture_size.is_some()));
+            .is_some_and(|e| e.effective_raster_image_data().is_some() || e.effective_svg_data().is_some() || e.canvas_data().is_some_and(|c| c.texture_size.is_some()));
         let is_sub_doc = node
             .element_data()
             .and_then(|el| el.sub_doc_data())
@@ -1513,14 +1513,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                     cx.draw_image(scene);
                                     #[cfg(feature = "svg")]
                                     cx.draw_svg(scene);
-                                    #[cfg(feature = "custom-widget")]
-                                    cx.draw_custom_widget(scene);
-                                    cx.draw_sub_document(scene);
-                                    cx.draw_input(scene);
-                                    cx.draw_text_input_text(scene, content_position);
-                                    cx.draw_inline_layout(scene, content_position);
-                                    cx.draw_marker(scene, content_position);
-                                    cx.draw_children(scene, cx.transform, child_clip_rect);
+                                    if cx.element.content_image.is_none() {
+                                        #[cfg(feature = "custom-widget")]
+                                        cx.draw_custom_widget(scene);
+                                        cx.draw_sub_document(scene);
+                                        cx.draw_input(scene);
+                                        cx.draw_text_input_text(scene, content_position);
+                                        cx.draw_inline_layout(scene, content_position);
+                                        cx.draw_marker(scene, content_position);
+                                        cx.draw_children(scene, cx.transform, child_clip_rect);
+                                    }
                                 },
                             );
                         }
@@ -1662,7 +1664,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             element,
             transform,
             #[cfg(feature = "svg")]
-            svg: element.svg_data(),
+            svg: element.effective_svg_data(),
             text_input: element.text_input_data(),
             list_item: element.list_item_data.as_deref(),
             devtools: self.dom.devtools(),
@@ -2215,7 +2217,11 @@ impl ElementCx<'_, '_> {
         let x = self.frame.content_box.origin().x;
         let y = self.frame.content_box.origin().y;
 
-        // let object_fit = self.style.clone_object_fit();
+        let object_fit = if self.node.local_name() == "img" || self.element.content_image.is_some() {
+            self.style.clone_object_fit()
+        } else {
+            ObjectFit::Contain
+        };
         let object_position = self.style.clone_object_position();
 
         // Apply object-fit algorithm
@@ -2227,7 +2233,7 @@ impl ElementCx<'_, '_> {
             width: svg_size.width(),
             height: svg_size.height(),
         };
-        let paint_size = compute_object_fit(container_size, Some(object_size), ObjectFit::Contain);
+        let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
 
         // Compute object-position
         let x_offset = object_position.horizontal.resolve(
@@ -2251,7 +2257,8 @@ impl ElementCx<'_, '_> {
     }
 
     fn draw_image(&self, scene: &mut impl PaintScene) {
-        if let Some(canvas) = self.element.canvas_data()
+        if self.element.content_image.is_none()
+            && let Some(canvas) = self.element.canvas_data()
             && let Some([width, height]) = canvas.texture_size
         {
             let rect = self.frame.content_box;
@@ -2267,7 +2274,7 @@ impl ElementCx<'_, '_> {
                 &Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
             return;
         }
-        if let Some(image) = self.element.raster_image_data() {
+        if let Some(image) = self.element.effective_raster_image_data() {
             let x = self.frame.content_box.origin().x;
             let y = self.frame.content_box.origin().y;
 

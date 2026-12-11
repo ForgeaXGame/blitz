@@ -396,6 +396,10 @@ pub struct BaseDocument {
     /// the style traversal and by pseudo-element box construction).
     pub(crate) pending_style_image_nodes: Vec<NodeId>,
 
+    /// Whether style/SVG image flushing initiated a fetch during the current resolve pass
+    /// whose synchronous response (e.g. `data:` URL) should be drained before layout.
+    pub(crate) pending_sync_image_fetches: bool,
+
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
     pub(crate) pending_critical_resources: HashSet<usize>,
@@ -587,6 +591,7 @@ impl BaseDocument {
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
+            pending_sync_image_fetches: false,
             pending_critical_resources: HashSet::new(),
             resource_errors: Vec::new(),
             controls_to_form: HashMap::new(),
@@ -1780,7 +1785,7 @@ impl BaseDocument {
                         let images = match image_type {
                             ImageType::Background(_) => &mut el.background_images,
                             ImageType::Mask(_) => &mut el.mask_images,
-                            ImageType::Image => unreachable!(),
+                            ImageType::Image | ImageType::Content => unreachable!(),
                         };
                         images.get_mut(idx)
                     });
@@ -1788,6 +1793,16 @@ impl BaseDocument {
                         layer_image.status = Status::Ok;
                         layer_image.image = image.clone();
                     }
+                }
+                ImageType::Content => {
+                    if let Some(el) = node.element_data_mut() {
+                        if let Some(content_image) = el.content_image.as_mut() {
+                            content_image.status = Status::Ok;
+                            content_image.image = image.clone();
+                        }
+                    }
+                    node.clear_layout_cache();
+                    node.insert_damage(ALL_DAMAGE);
                 }
             }
         }

@@ -2557,10 +2557,20 @@ fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
     }
 
     node.data.downcast_element().is_some_and(|el| {
-        out_of_sync(
-            &style.get_background().background_image.0,
-            &el.background_images,
-        ) || out_of_sync(&style.get_svg().mask_image.0, &el.mask_images)
+        let content_out_of_sync = match (
+            crate::layout::damage::content_replacement_image_url(style),
+            el.content_image.as_ref(),
+        ) {
+            (Some(url), Some(data)) => **url != *data.url,
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        content_out_of_sync
+            || out_of_sync(
+                &style.get_background().background_image.0,
+                &el.background_images,
+            )
+            || out_of_sync(&style.get_svg().mask_image.0, &el.mask_images)
     })
 }
 

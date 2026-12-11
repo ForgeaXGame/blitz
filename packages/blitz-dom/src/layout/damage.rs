@@ -7,12 +7,35 @@ use crate::node::NodeFlags;
 use crate::tree::NodeTree;
 use crate::{
     BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
+    util::ImageType,
 };
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::selector_parser::RestyleDamage;
 use style::url::ComputedUrl;
+use style::values::generics::counters::{Content, ContentItem};
 use style::values::generics::image::Image as StyloImage;
+
+/// Extract a CSS Content Level 3 `content: url(<image>)` replacement URL on a regular element.
+pub(crate) fn content_replacement_image_url(
+    style: &ComputedValues,
+) -> Option<&style::servo_arc::Arc<url::Url>> {
+    if style.is_pseudo_style() {
+        return None;
+    }
+    match &style.get_counters().content {
+        Content::Items(item_data) => {
+            let items = &item_data.items[0..item_data.alt_start];
+            if items.len() == 1 {
+                if let ContentItem::Image(StyloImage::Url(ComputedUrl::Valid(url))) = &items[0] {
+                    return Some(url);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::DisplayInside;
 use style::values::specified::box_::DisplayOutside;
@@ -381,7 +404,10 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
             }
         }
 
-        if new.is_pseudo_style() && old.get_counters().content != new.get_counters().content {
+        if old.get_counters().content != new.get_counters().content
+            && (new.is_pseudo_style()
+                || content_replacement_image_url(old) != content_replacement_image_url(new))
+        {
             return true;
         }
 
@@ -515,7 +541,76 @@ impl BaseDocument {
             }
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Background);
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Mask);
+            self.flush_content_image_from_style(node_id);
         }
+    }
+
+    /// Flush a CSS Content Level 3 `content: url(<image>)` replacement on a regular element.
+    fn flush_content_image_from_style(&mut self, node_id: NodeId) {
+        let doc_id = self.id();
+        let node = self.nodes.get_mut(node_id).unwrap();
+        let style = {
+            let stylo_element_data = node.try_stylo_element_data().and_then(|s| s.get());
+            let primary_styles = stylo_element_data
+                .as_ref()
+                .and_then(|data| data.styles.get_primary());
+            let Some(style) = primary_styles else {
+                return;
+            };
+            style.clone()
+        };
+        let Some(elem) = node.data.downcast_element_mut() else {
+            return;
+        };
+
+        let new_image = match content_replacement_image_url(&style) {
+            Some(new_url) => {
+                if elem
+                    .content_image
+                    .as_ref()
+                    .is_some_and(|old| **new_url == *old.url)
+                {
+                    return;
+                }
+                let url_str = new_url.as_str();
+                if let Some(cached_image) = self.image_cache.get(url_str) {
+                    Some(ImageResourceData {
+                        url: new_url.clone(),
+                        status: Status::Ok,
+                        image: cached_image.clone(),
+                    })
+                } else if let Some(waiting_list) = self.pending_images.get_mut(url_str) {
+                    waiting_list.push((node_id, ImageType::Content));
+                    Some(ImageResourceData::new(new_url.clone()))
+                } else {
+                    self.pending_images
+                        .insert(url_str.to_string(), vec![(node_id, ImageType::Content)]);
+                    self.pending_sync_image_fetches = true;
+                    self.net_provider.fetch(
+                        doc_id,
+                        crate::net::stamped_request((**new_url).clone(), self.abort_signal.as_ref()),
+                        ResourceHandler::boxed(
+                            self.tx.clone(),
+                            doc_id,
+                            None,
+                            self.shell_provider.clone(),
+                            ImageHandler::new(ImageType::Content),
+                        ),
+                    );
+                    Some(ImageResourceData::new(new_url.clone()))
+                }
+            }
+            None => {
+                if elem.content_image.is_none() {
+                    return;
+                }
+                None
+            }
+        };
+
+        elem.content_image = new_image;
+        node.clear_layout_cache();
+        node.insert_damage(ALL_DAMAGE);
     }
 
     /// Flush a CSS image layer list (`background-image` or `mask-image`) from style
@@ -583,6 +678,7 @@ impl BaseDocument {
                         tracing::info!("Fetching image {url_str}");
                         self.pending_images
                             .insert(url_str.to_string(), vec![(node_id, kind.image_type(idx))]);
+                        self.pending_sync_image_fetches = true;
 
                         self.net_provider.fetch(
                             doc_id,

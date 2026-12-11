@@ -123,10 +123,13 @@ impl BaseDocument {
 
         let pt3 = crate::util::PerfTimer::now();
         self.resolve_deferred_tasks();
-        // Flush background/mask images from style to dedicated storage on the
+        // Flush background/mask/content images from style to dedicated storage on the
         // nodes whose style changed (queued by the style traversal and by
         // pseudo-element box construction), fetching any not-yet-loaded images.
         self.flush_pending_style_images();
+        if std::mem::take(&mut self.pending_sync_image_fetches) {
+            self.handle_messages();
+        }
         phases_us[3] = pt3.elapsed_us_u32();
         timer.record_time("pconstruct");
 
