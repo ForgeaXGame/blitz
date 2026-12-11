@@ -65,6 +65,9 @@ pub enum Resource {
     Image(ImageType, u32, u32, Arc<Vec<u8>>),
     #[cfg(feature = "svg")]
     Svg(ImageType, crate::node::SvgImageData),
+    /// Raw encoded image bytes fetched for an external `<image href="...">` inside an inline `<svg>`.
+    #[cfg(feature = "svg")]
+    SvgExternalImage(String, Arc<Vec<u8>>),
     Css(DocumentStyleSheet),
     /// Stylesheet loaded for an `@import` rule, to be attached to the rule on the document thread
     ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
@@ -640,6 +643,27 @@ impl ImageHandler {
             "Could not parse image ({} bytes): image-crate error: {image_err}; svg fallback error: {svg_err}",
             bytes.len()
         ))
+    }
+}
+
+/// Fetches raw image bytes referenced by `<image href="...">` inside an inline `<svg>`.
+#[cfg(feature = "svg")]
+pub(crate) struct SvgExternalImageHandler {
+    pub(crate) url: String,
+}
+
+#[cfg(feature = "svg")]
+impl NetHandler for ResourceHandler<SvgExternalImageHandler> {
+    fn failed(self: Box<Self>, resolved_url: String, message: String) {
+        self.respond(resolved_url, Err(message));
+    }
+
+    fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
+        let url = self.data.url.clone();
+        self.respond(
+            resolved_url,
+            Ok(Resource::SvgExternalImage(url, Arc::new(bytes.to_vec()))),
+        );
     }
 }
 

@@ -396,6 +396,13 @@ pub struct BaseDocument {
     /// the style traversal and by pseudo-element box construction).
     pub(crate) pending_style_image_nodes: Vec<NodeId>,
 
+    /// Raw encoded image bytes cached by resolved URL for `<image href="...">`
+    /// elements inside inline `<svg>` subtrees.
+    #[cfg(feature = "svg")]
+    pub(crate) svg_external_images: HashMap<String, Arc<Vec<u8>>>,
+    /// In-flight inline `<svg>` external image fetches mapped to waiting `<svg>` nodes.
+    #[cfg(feature = "svg")]
+    pub(crate) svg_external_image_waiters: HashMap<String, Vec<NodeId>>,
     /// Whether style/SVG image flushing initiated a fetch during the current resolve pass
     /// whose synchronous response (e.g. `data:` URL) should be drained before layout.
     pub(crate) pending_sync_image_fetches: bool,
@@ -591,6 +598,10 @@ impl BaseDocument {
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
+            #[cfg(feature = "svg")]
+            svg_external_images: HashMap::new(),
+            #[cfg(feature = "svg")]
+            svg_external_image_waiters: HashMap::new(),
             pending_sync_image_fetches: false,
             pending_critical_resources: HashSet::new(),
             resource_errors: Vec::new(),
@@ -1433,6 +1444,111 @@ impl BaseDocument {
         crate::util::walk_tree(0, &self.nodes[node_id]);
     }
 
+    /// Parse (or re-parse) an inline `<svg>` element, fetching any external
+    /// `<image href="...">` / `<image xlink:href="...">` sub-resources through
+    /// the document's `NetProvider` and resolving cached bytes via a custom
+    /// `usvg::ImageHrefResolver`.
+    #[cfg(feature = "svg")]
+    pub(crate) fn reparse_inline_svg(&mut self, svg_node_id: NodeId) {
+        let Some(node) = self.get_node(svg_node_id) else {
+            return;
+        };
+        let outer_html = node.svg_source();
+
+        // Collect external `<image>` hrefs from the inline `<svg>` DOM subtree.
+        let mut external_hrefs: Vec<String> = Vec::new();
+        let mut stack: Vec<NodeId> = vec![svg_node_id];
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.nodes.get(id) else {
+                continue;
+            };
+            if let Some(el) = n.element_data() {
+                if &*el.name.local == "image" {
+                    for attr in el.attrs.iter() {
+                        let local: &str = &attr.name.local;
+                        if local == "href" || local == "xlink:href" {
+                            let val = attr.value.trim();
+                            if !val.is_empty()
+                                && !val.starts_with("data:")
+                                && !val.starts_with("DATA:")
+                            {
+                                external_hrefs.push(val.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            stack.extend(n.children.iter().copied());
+        }
+
+        for raw_href in external_hrefs {
+            let Some(resolved_url) = self.url.resolve_relative(&raw_href) else {
+                continue;
+            };
+            let key = resolved_url.to_string();
+            if self.svg_external_images.contains_key(&key) {
+                continue;
+            }
+            let waiters = self
+                .svg_external_image_waiters
+                .entry(key.clone())
+                .or_default();
+            let should_fetch = waiters.is_empty();
+            if !waiters.contains(&svg_node_id) {
+                waiters.push(svg_node_id);
+            }
+            if should_fetch {
+                self.pending_sync_image_fetches = true;
+                self.net_provider.fetch(
+                    self.id(),
+                    self.build_request(resolved_url),
+                    ResourceHandler::boxed(
+                        self.tx.clone(),
+                        self.id,
+                        Some(svg_node_id),
+                        self.shell_provider.clone(),
+                        crate::net::SvgExternalImageHandler { url: key },
+                    ),
+                );
+            }
+        }
+
+        let base_url = self.url.clone();
+        let cache = &self.svg_external_images;
+        let resolver = usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(move |href: &str, opts: &usvg::Options| {
+                let resolved = base_url.resolve_relative(href)?;
+                let bytes = cache.get(resolved.as_str())?;
+                crate::util::sniff_usvg_image_kind(Arc::clone(bytes), opts)
+            }),
+        };
+
+        match crate::util::parse_svg_image_with_resolver(outer_html.as_bytes(), resolver) {
+            Ok(svg) => {
+                if let Some(el) = self
+                    .get_node_mut(svg_node_id)
+                    .and_then(|n| n.element_data_mut())
+                {
+                    el.special_data =
+                        SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
+                }
+            }
+            Err(err) => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    node_id = ?svg_node_id,
+                    html = outer_html,
+                    error = ?err,
+                    "SVG parse failed",
+                );
+                #[cfg(not(feature = "tracing"))]
+                let _ = err;
+            }
+        }
+    }
+
     pub fn reload_resource_by_href(&mut self, href_to_reload: &str) {
         for &node_id in self.nodes_to_stylesheet.keys() {
             let node = &self.nodes[node_id];
@@ -1633,6 +1749,11 @@ impl BaseDocument {
                     .push((res.resolved_url.clone(), err.clone()));
                 if let Some(url) = res.resolved_url.as_ref() {
                     let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
+                    #[cfg(feature = "svg")]
+                    let svg_waiters = self
+                        .svg_external_image_waiters
+                        .remove(url)
+                        .unwrap_or_default();
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         url = url.as_str(),
@@ -1641,7 +1762,13 @@ impl BaseDocument {
                         "Resource load failed"
                     );
                     #[cfg(not(feature = "tracing"))]
-                    let _ = (waiting_nodes, err);
+                    {
+                        let _ = (waiting_nodes, err);
+                        #[cfg(feature = "svg")]
+                        let _ = svg_waiters;
+                    }
+                    #[cfg(all(feature = "tracing", feature = "svg"))]
+                    let _ = svg_waiters;
                 } else {
                     #[cfg(feature = "tracing")]
                     tracing::warn!(error = err.as_str(), "Resource load failed (no url)");
@@ -1685,6 +1812,19 @@ impl BaseDocument {
                 };
 
                 self.apply_loaded_image(url, image);
+            }
+            #[cfg(feature = "svg")]
+            Resource::SvgExternalImage(url, bytes) => {
+                self.svg_external_images.insert(url.clone(), bytes);
+                if let Some(waiters) = self.svg_external_image_waiters.remove(&url) {
+                    for svg_node_id in waiters {
+                        if self.nodes.get(svg_node_id).is_some() {
+                            self.reparse_inline_svg(svg_node_id);
+                            self.bump_paint_version_ancestors(svg_node_id);
+                        }
+                    }
+                    self.shell_provider.request_redraw();
+                }
             }
             Resource::DocumentSrc(html) => {
                 let Some(node_id) = res.node_id else {

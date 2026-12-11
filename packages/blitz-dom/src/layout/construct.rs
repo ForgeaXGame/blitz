@@ -460,53 +460,31 @@ fn collect_layout_children_with_wrap(
             if !appearance_none {
                 return;
             }
-        }
-
-        #[cfg(feature = "svg")]
-        if matches!(tag_name, "svg") {
-            let outer_html = doc.get_node(container_node_id).unwrap().svg_source();
-
-            // Remove contruction damage from subtree
-            doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
-                doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
-            });
-
-            match crate::util::parse_svg_image(outer_html.as_bytes()) {
-                Ok(svg) => {
-                    doc.get_node_mut(container_node_id)
-                        .unwrap()
-                        .element_data_mut()
-                        .unwrap()
-                        .special_data =
-                        SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
-                }
-                Err(err) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
-                        node_id = ?container_node_id,
-                        html = outer_html,
-                        error = ?err,
-                        "SVG parse failed",
-                    );
-                    #[cfg(not(feature = "tracing"))]
-                    let _ = err;
-                }
-            };
-            return;
-        }
-
-        //Only ol tags have start and reversed attributes
-        let (mut index, reversed) = if tag_name == "ol" {
-            (
-                el.attr_parsed(local_name!("start"))
-                    .map(|start: usize| start - 1)
-                    .unwrap_or(0),
-                el.attr_parsed(local_name!("reversed")).unwrap_or(false),
-            )
         } else {
-            (0, false)
-        };
-        collect_list_item_children(doc, &mut index, reversed, container_node_id);
+            #[cfg(feature = "svg")]
+            if matches!(tag_name, "svg") {
+                // Remove construction damage from subtree
+                doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
+                    doc.nodes[id]
+                        .remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
+                });
+                doc.reparse_inline_svg(container_node_id);
+                return;
+            }
+
+            //Only ol tags have start and reversed attributes
+            let (mut index, reversed) = if tag_name == "ol" {
+                (
+                    el.attr_parsed(local_name!("start"))
+                        .map(|start: usize| start - 1)
+                        .unwrap_or(0),
+                    el.attr_parsed(local_name!("reversed")).unwrap_or(false),
+                )
+            } else {
+                (0, false)
+            };
+            collect_list_item_children(doc, &mut index, reversed, container_node_id);
+        }
     }
 
     // Skip further construction if the node has no children or psuedo-children
