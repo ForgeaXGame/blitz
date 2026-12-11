@@ -1058,6 +1058,7 @@ impl BaseDocument {
             .unwrap()
             .set_sub_document(sub_document);
         self.sub_document_nodes.insert(node_id);
+        self.bump_paint_version_ancestors(node_id);
     }
 
     pub fn remove_sub_document(&mut self, node_id: NodeId) {
@@ -1069,6 +1070,7 @@ impl BaseDocument {
         if let Some(load) = self.iframe_loads.remove(&node_id) {
             load.abort_controller.abort();
         }
+        self.bump_paint_version_ancestors(node_id);
     }
 
     /// Poll all sub-documents (see [`Document::poll`]), allowing them to make progress
@@ -1713,6 +1715,22 @@ impl BaseDocument {
 
         // Put Reciever back
         self.rx = Some(rx);
+
+        // Drain messages queued for attached iframe sub-documents (e.g. stylesheets,
+        // images, fonts, or nested iframes fetched via the shared NetProvider).
+        if !self.sub_document_nodes.is_empty() {
+            let subdoc_ids: Vec<NodeId> = self.sub_document_nodes.iter().copied().collect();
+            for node_id in subdoc_ids {
+                if let Some(mut sub_doc) = self
+                    .nodes
+                    .get_mut(node_id)
+                    .and_then(|node| node.subdoc_mut())
+                    .map(|doc| doc.inner_mut())
+                {
+                    sub_doc.handle_messages();
+                }
+            }
+        }
     }
 
     pub fn handle_message(&mut self, msg: DocumentEvent) {
@@ -3702,7 +3720,16 @@ impl BaseDocument {
         let node = &self.nodes[node_id];
 
         if let Some(subdoc) = node.subdoc().map(|doc| doc.inner()) {
-            return subdoc.get_cursor();
+            let sub_has_hover = subdoc
+                .hover_hit_node_id
+                .is_some_and(|id| subdoc.nodes.contains_key(id))
+                || subdoc.get_hover_node_id().is_some();
+            if sub_has_hover {
+                return subdoc.get_cursor();
+            }
+            // When the sub-document has no active hover node yet, fall through to the
+            // iframe element's own CSS `cursor` instead of returning `None` (which signals
+            // `cursor: none` and hides the host cursor).
         }
 
         let style = node.primary_styles()?;

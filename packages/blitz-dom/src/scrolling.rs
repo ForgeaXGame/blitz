@@ -251,17 +251,36 @@ impl BaseDocument {
     ) -> Option<bool> {
         let node = self.nodes.get_mut(node_id)?;
 
-        if let Some(mut sub_doc) = node.subdoc_mut().map(|doc| doc.inner_mut()) {
+        let sub_doc_scroll = if let Some(mut sub_doc) = node.subdoc_mut().map(|doc| doc.inner_mut())
+        {
             let target = sub_doc
                 .get_hover_node_id()
                 .map_or(ScrollTarget::Viewport, ScrollTarget::Node);
-            // TODO: propagate the remaining scroll to the outer document
-            let request = ScrollRequest {
+            let sub_request = ScrollRequest {
                 target,
                 amount: ScrollAmount::By(delta),
                 ..request
             };
-            return Some(sub_doc.scroll(request, dispatch_event));
+            // Sub-document DOM scroll events carry sub-document NodeIds; keep them isolated
+            // from the parent document's `dispatch_event` callback.
+            Some(sub_doc.scroll(sub_request, &mut |_| {}))
+        } else {
+            None
+        };
+        if let Some(sub_changed) = sub_doc_scroll {
+            if sub_changed {
+                self.bump_paint_version_ancestors(node_id);
+                return Some(true);
+            }
+            if let Some(next) = self.next_scroller_in_chain(ScrollTarget::Node(node_id)) {
+                let outer_request = ScrollRequest {
+                    target: next,
+                    amount: ScrollAmount::By(delta),
+                    ..request
+                };
+                return Some(self.scroll(outer_request, dispatch_event));
+            }
+            return Some(false);
         }
 
         // Single-line inputs scroll their text horizontally, multi-line inputs vertically.
