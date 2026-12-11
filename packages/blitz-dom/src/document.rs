@@ -2987,6 +2987,160 @@ impl BaseDocument {
         }
     }
 
+    /// Resolves four CSS border-corner radii against `(box_w_css, box_h_css)`, clamped to
+    /// `0.5 * min(box_w_css, box_h_css)`. Returns `(max_radius, uniform_circular_radius_opt)`.
+    fn resolve_corner_radii_summary(
+        corners: [&style::values::computed::BorderCornerRadius; 4],
+        box_w_css: f32,
+        box_h_css: f32,
+    ) -> Option<(f64, Option<f64>)> {
+        use style::values::computed::CSSPixelLength;
+        let w = CSSPixelLength::new(box_w_css.max(0.0));
+        let h = CSSPixelLength::new(box_h_css.max(0.0));
+        let max_r = f64::from(box_w_css.min(box_h_css).max(0.0)) * 0.5;
+        let mut first: Option<f64> = None;
+        let mut uniform = true;
+        let mut max_seen = 0.0f64;
+        for c in corners {
+            let rx = f64::from(c.0.width.0.resolve(w).px());
+            let ry = f64::from(c.0.height.0.resolve(h).px());
+            if !rx.is_finite() || !ry.is_finite() || rx < 0.0 || ry < 0.0 {
+                return None;
+            }
+            let rx = rx.min(max_r);
+            let ry = ry.min(max_r);
+            max_seen = max_seen.max(rx).max(ry);
+            match first {
+                None => {
+                    first = Some(rx);
+                    if (rx - ry).abs() > 0.01 {
+                        uniform = false;
+                    }
+                }
+                Some(f) => {
+                    if (rx - f).abs() > 0.01 || (ry - f).abs() > 0.01 {
+                        uniform = false;
+                    }
+                }
+            }
+        }
+        Some((max_seen, uniform.then_some(first.unwrap_or(0.0))))
+    }
+
+    /// Returns `Some(clip_radius_css)` when an element's `clip-path` is 100% representable by
+    /// (or strictly subsumed by) the promoted canvas layer's border-box uniform rounded-rect SDF
+    /// clip (`border-radius`), or `None` when the element must demote to inline painting.
+    fn promoted_canvas_clip_path_radius_px(
+        node: &Node,
+        self_style: &style::properties::ComputedValues,
+        box_w_css: f32,
+        box_h_css: f32,
+    ) -> Option<f64> {
+        use style::values::computed::CSSPixelLength;
+        use style::values::generics::basic_shape::{
+            ClipPath, GenericBasicShape, ShapeBox, ShapeGeometryBox,
+        };
+
+        let is_border_box = |geom: &ShapeGeometryBox| {
+            matches!(
+                geom,
+                ShapeGeometryBox::ElementDependent
+                    | ShapeGeometryBox::StrokeBox
+                    | ShapeGeometryBox::ViewBox
+                    | ShapeGeometryBox::ShapeBox(ShapeBox::BorderBox)
+            )
+        };
+
+        match &self_style.get_svg().clip_path {
+            ClipPath::None => Some(0.0),
+            ClipPath::Box(geom) if is_border_box(geom) => Some(0.0),
+            ClipPath::Shape(basic_shape, geom) if is_border_box(geom) => {
+                let GenericBasicShape::Rect(inset_rect) = &**basic_shape else {
+                    return None;
+                };
+                if !box_w_css.is_finite()
+                    || !box_h_css.is_finite()
+                    || box_w_css <= 0.0
+                    || box_h_css <= 0.0
+                {
+                    return None;
+                }
+                let w = CSSPixelLength::new(box_w_css);
+                let h = CSSPixelLength::new(box_h_css);
+                let top = inset_rect.rect.0.resolve(h).px();
+                let right = inset_rect.rect.1.resolve(w).px();
+                let bottom = inset_rect.rect.2.resolve(h).px();
+                let left = inset_rect.rect.3.resolve(w).px();
+                if !top.is_finite()
+                    || !right.is_finite()
+                    || !bottom.is_finite()
+                    || !left.is_finite()
+                    || top > 0.01
+                    || right > 0.01
+                    || bottom > 0.01
+                    || left > 0.01
+                {
+                    return None;
+                }
+                let (clip_max_r, clip_uniform_r) = Self::resolve_corner_radii_summary(
+                    [
+                        &inset_rect.round.top_left,
+                        &inset_rect.round.top_right,
+                        &inset_rect.round.bottom_right,
+                        &inset_rect.round.bottom_left,
+                    ],
+                    box_w_css,
+                    box_h_css,
+                )?;
+                let border = self_style.get_border();
+                let (_, border_uniform_r) = Self::resolve_corner_radii_summary(
+                    [
+                        &border.border_top_left_radius,
+                        &border.border_top_right_radius,
+                        &border.border_bottom_right_radius,
+                        &border.border_bottom_left_radius,
+                    ],
+                    box_w_css,
+                    box_h_css,
+                )?;
+                let _ = node;
+                if let Some(r_border) = border_uniform_r {
+                    if clip_max_r <= r_border + 0.01 {
+                        Some(r_border)
+                    } else {
+                        clip_uniform_r.map(|r_clip| r_border.max(r_clip))
+                    }
+                } else if clip_max_r <= 0.01 {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves the effective uniform corner radius (in CSS px) for a promoted `<canvas>` layer,
+    /// combining `border-radius` with any compatible zero-inset `clip-path: inset(0 round ...)`.
+    pub fn resolved_promoted_canvas_radius_px(
+        &self,
+        node_id: NodeId,
+        box_w_css: f32,
+        box_h_css: f32,
+    ) -> f64 {
+        let base = self.resolved_border_top_left_radius_px(node_id, box_w_css);
+        let Some(node) = self.nodes.get(node_id) else {
+            return base;
+        };
+        let Some(style) = node.primary_styles() else {
+            return base;
+        };
+        match Self::promoted_canvas_clip_path_radius_px(node, &style, box_w_css, box_h_css) {
+            Some(clip_r) => base.max(clip_r),
+            None => base,
+        }
+    }
+
     /// Classify whether a `<canvas>` element is hidden, must be painted inline in CSS
     /// painter's order, or may safely be promoted to an independent GPU layer drawn behind
     /// the UI overlay.
@@ -3026,11 +3180,19 @@ impl BaseDocument {
                 self_box.rotate,
                 style::values::generics::transform::GenericRotate::None
             );
+        let layout_size = node.final_layout().size;
+        let clip_path_incompatible = Self::promoted_canvas_clip_path_radius_px(
+            node,
+            &self_style,
+            layout_size.width,
+            layout_size.height,
+        )
+        .is_none();
         if self_effects.opacity < 1.0
             || self_effects.mix_blend_mode != MixBlendMode::Normal
             || !self_effects.filter.0.is_empty()
             || !self_effects.backdrop_filter.0.is_empty()
-            || !matches!(self_style.get_svg().clip_path, ClipPath::None)
+            || clip_path_incompatible
             || has_self_transform
         {
             return CanvasPromotionState::Inline;
