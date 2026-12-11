@@ -582,12 +582,31 @@ fn flush_line_decorations(
     }
 }
 
+/// Whether glyph outlines should undergo TrueType/auto grid-fitting during rasterization.
+///
+/// Unhinted outlines preserve true cap heights and optical overshoots matching Parley's
+/// unhinted layout metrics and modern HiDPI / game UI engines (CoreText, Skia, Flutter).
+/// Synthetic emboldening (`embolden != 0`) keeps pixel-space rasterization (`hint = true`)
+/// because `glifo 0.4` expands unhinted outlines in `upem` cache space rather than device pixels.
+#[inline]
+pub(crate) fn should_hint_glyphs(embolden: kurbo::Vec2) -> bool {
+    embolden != kurbo::Vec2::ZERO
+}
+
 fn glyph_embolden(font_size: f32, scale: f64, synthesize_bold: bool) -> kurbo::Vec2 {
     // Parley resolves real weight faces/axes first. Its synthesis request is
     // used only when the prepared font has no matching bold face.
     if synthesize_bold {
-        let radius = f64::from(font_size) * 0.025;
-        kurbo::Vec2::new(radius, radius)
+        // Match Skia's SkScalerContext::computeFakeBoldScale: total horizontal stroke
+        // expansion interpolates linearly from 1/24 (<= 9 CSS px) to 1/32 (>= 36 CSS px).
+        // `kurbo::expand_path` offsets each side by `amount`, so per-side radius is half
+        // of total expansion, with gentler vertical expansion to preserve cap height.
+        let css_size = (f64::from(font_size) / scale.max(1e-3)).clamp(9.0, 36.0);
+        let t = (css_size - 9.0) / (36.0 - 9.0);
+        let total_factor = (1.0 / 24.0) + ((1.0 / 32.0) - (1.0 / 24.0)) * t;
+        let rx = f64::from(font_size) * total_factor * 0.5;
+        let ry = rx * 0.5;
+        kurbo::Vec2::new(rx, ry)
     } else if FONT_EMBOLDEN_ENABLED {
         let fs = f64::from(font_size) / scale;
         kurbo::Vec2::new((0.015125 * fs).min(0.3), (0.0121 * fs).min(0.3))
@@ -687,7 +706,7 @@ pub(crate) fn stroke_text<'a>(
                     scene.draw_glyphs(
                         run.font(),
                         font_size,
-                        !FONT_EMBOLDEN_ENABLED,
+                        should_hint_glyphs(embolden),
                         bytemuck::cast_slice(run.normalized_coords()),
                         embolden,
                         &stroke,
@@ -705,7 +724,7 @@ pub(crate) fn stroke_text<'a>(
                 scene.draw_glyphs(
                     run.font(),
                     font_size,
-                    !FONT_EMBOLDEN_ENABLED,
+                    should_hint_glyphs(embolden),
                     bytemuck::cast_slice(run.normalized_coords()),
                     embolden,
                     Fill::NonZero,
@@ -830,7 +849,7 @@ pub(crate) fn stroke_text<'a>(
                     scene.draw_glyphs(
                         font,
                         font_size,
-                        !FONT_EMBOLDEN_ENABLED,
+                        should_hint_glyphs(embolden),
                         normalized_coords,
                         embolden,
                         paint_style,

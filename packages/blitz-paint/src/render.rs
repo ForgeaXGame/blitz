@@ -2034,7 +2034,7 @@ impl ElementCx<'_, '_> {
                             let parley::PositionedLayoutItem::GlyphRun(glyphs) = item else { continue; };
                             let run = glyphs.run();
                             scene.draw_glyphs(
-                                run.font(), run.font_size(), true,
+                                run.font(), run.font_size(), crate::text::should_hint_glyphs(Vec2::ZERO),
                                 bytemuck::cast_slice(run.normalized_coords()), Vec2::ZERO,
                                 Fill::NonZero, &anyrender::Paint::from(Color::WHITE), 1.0,
                                 transform, None,
