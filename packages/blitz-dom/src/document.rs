@@ -467,6 +467,7 @@ impl BaseDocument {
         style_config::set_pref!("layout.grid.enabled", true);
         style_config::set_pref!("layout.css.has-selector.enabled", true);
         style_config::set_pref!("layout.css.at-scope.enabled", true);
+        style_config::set_pref!("layout.css.calc-typed-arithmetic.enabled", true);
         style_config::set_pref!("layout.css.nth-child-of.enabled", true);
         style_config::set_pref!("layout.css.line-clamp.enabled", true);
         style_config::set_pref!("layout.css.starting-style-at-rules.enabled", true);
