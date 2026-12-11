@@ -682,6 +682,10 @@ impl NetHandler for ResourceHandler<ImageHandler> {
         let result = self.data.parse(bytes);
         self.respond(resolved_url, result)
     }
+
+    fn accepts_decoded_raster(&self) -> bool {
+        true
+    }
 }
 
 impl ImageHandler {
