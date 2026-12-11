@@ -1456,7 +1456,7 @@ impl BaseDocument {
         let Some(node) = self.get_node(svg_node_id) else {
             return;
         };
-        let outer_html = node.svg_source();
+        let (outer_html, node_id_map) = node.svg_source_with_node_ids();
 
         // Collect external `<image>` hrefs from the inline `<svg>` DOM subtree.
         let mut external_hrefs: Vec<String> = Vec::new();
@@ -1530,6 +1530,7 @@ impl BaseDocument {
 
         match crate::util::parse_svg_image_with_resolver(outer_html.as_bytes(), resolver) {
             Ok(svg) => {
+                let svg = svg.with_node_id_map(node_id_map);
                 if let Some(el) = self
                     .get_node_mut(svg_node_id)
                     .and_then(|n| n.element_data_mut())
@@ -3845,6 +3846,13 @@ impl BaseDocument {
         if !self.get_node(node_id)?.has_boxes() {
             return Some(BoundingRect::default());
         }
+        // Inline `<svg>` descendants (`<path>`, `<circle>`, `<rect>`, `<use>`, etc.)
+        // have no Taffy layout boxes of their own; resolve their client rect from
+        // the enclosing `<svg>`'s parsed `usvg::Tree`.
+        #[cfg(feature = "svg")]
+        if let Some(rect) = self.inline_svg_descendant_client_rect(node_id, ancestor) {
+            return Some(rect);
+        }
         // Non-atomic inline elements have no layout box of their own: return
         // the union of their per-line-box fragment rects.
         if let Some(rects) = self.inline_fragment_rects(node_id) {
@@ -3863,6 +3871,56 @@ impl BaseDocument {
                 y: snap_to_layout_unit(pos.y as f64 - self.viewport_scroll().y),
                 width: snap_to_layout_unit(size.width as f64),
                 height: snap_to_layout_unit(size.height as f64),
+            },
+            ancestor,
+        ))
+    }
+
+    /// Resolve a viewport (or ancestor-relative) bounding rect for an inline
+    /// `<svg>` descendant element from its enclosing `<svg>`'s `usvg::Tree`.
+    #[cfg(feature = "svg")]
+    fn inline_svg_descendant_client_rect(
+        &self,
+        node_id: NodeId,
+        ancestor: Option<NodeId>,
+    ) -> Option<BoundingRect> {
+        let node = self.get_node(node_id)?;
+        let is_svg_descendant = node.element_data().is_some_and(|el| {
+            el.name.ns == markup5ever::ns!(svg) && el.name.local != local_name!("svg")
+        });
+        if !is_svg_descendant {
+            return None;
+        }
+        let mut cursor = node.parent;
+        let mut svg_id = None;
+        while let Some(pid) = cursor {
+            let parent = self.get_node(pid)?;
+            if parent.data.is_element_with_tag_name(&local_name!("svg")) {
+                svg_id = Some(pid);
+                break;
+            }
+            cursor = parent.parent;
+        }
+        let svg_id = svg_id?;
+        let svg_node = self.get_node(svg_id)?;
+        if !svg_node.has_boxes() {
+            return None;
+        }
+        let svg_data = svg_node
+            .element_data()
+            .filter(|el| el.content_image.is_none())
+            .and_then(|el| el.svg_image_data())?;
+        let local =
+            crate::node::svg_hit::inline_svg_child_local_bounds(svg_node, svg_data, node_id)?;
+        let (svg_pos, _) = self.physical_unrounded_geometry(svg_id);
+        let scroll = self.viewport_scroll();
+        Some(self.transform_client_rect(
+            svg_id,
+            BoundingRect {
+                x: snap_to_layout_unit(svg_pos.x as f64 + local.x0 - scroll.x),
+                y: snap_to_layout_unit(svg_pos.y as f64 + local.y0 - scroll.y),
+                width: snap_to_layout_unit(local.width()),
+                height: snap_to_layout_unit(local.height()),
             },
             ancestor,
         ))

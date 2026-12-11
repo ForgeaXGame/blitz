@@ -1654,6 +1654,28 @@ impl Node {
             }
         }
 
+        // Inline `<svg>` vector descendants (`<path>`, `<circle>`, `<rect>`, `<use>`, etc.).
+        // Tested even if the outer `<svg>` has `pointer-events: none` because descendants may
+        // re-enable hit-testing (e.g. `pointer-events: fill`).
+        #[cfg(feature = "svg")]
+        if self.data.is_element_with_tag_name(&local_name!("svg"))
+            && let Some(svg_data) = self
+                .element_data()
+                .filter(|el| el.content_image.is_none())
+                .and_then(|el| el.svg_image_data())
+        {
+            if let Some(svg_child_id) =
+                crate::node::svg_hit::hit_inline_svg_child(self, svg_data, x, y)
+            {
+                return Some(HitResult {
+                    node_id: svg_child_id,
+                    x,
+                    y,
+                    is_text: false,
+                });
+            }
+        }
+
         // Self (this node)
         if matches_self && !pointer_events_none {
             return Some(HitResult {

@@ -212,11 +212,15 @@ impl BaseDocument {
         }
 
         // An inline `<svg>` is rendered from a snapshot of its subtree (with
-        // `currentColor` resolved) taken during box construction, so it must be
-        // rebuilt whenever the style of the `<svg>` or any descendant changes.
+        // `currentColor` and computed SVG styles resolved) taken during box
+        // construction, so it must be rebuilt whenever the style or attributes
+        // of the `<svg>` or any descendant change. Propagate `CONSTRUCT_DESCENDENT`
+        // to ancestors so `resolve_layout_children` is guaranteed to descend to
+        // this `<svg>` even for pure paint restyles (e.g. `:hover` / `.hov`).
         #[cfg(feature = "svg")]
         if !damage.is_empty() && node.data.is_element_with_tag_name(&local_name!("svg")) {
             damage.insert(CONSTRUCT_BOX);
+            damage_for_parent.insert(CONSTRUCT_DESCENDENT);
         }
 
         // Store damage for current node

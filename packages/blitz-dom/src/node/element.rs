@@ -649,6 +649,14 @@ impl ElementData {
         }
     }
 
+    #[cfg(feature = "svg")]
+    pub fn svg_image_data(&self) -> Option<&SvgImageData> {
+        match self.image_data()? {
+            ImageData::Svg(data) => Some(data),
+            _ => None,
+        }
+    }
+
     pub fn text_input_data(&self) -> Option<&TextInputData> {
         match &self.special_data {
             SpecialElementData::TextInput(data) => Some(data),
