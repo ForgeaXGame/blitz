@@ -453,8 +453,13 @@ fn collect_layout_children_with_wrap(
         } else if tag_name == "input"
             && matches!(el.attr(local_name!("type")), Some("checkbox" | "radio"))
         {
+            let appearance_none = doc.nodes[container_node_id]
+                .primary_styles()
+                .is_some_and(|s| s.clone_appearance() == style::values::specified::Appearance::None);
             create_checkbox_input(doc, container_node_id);
-            return;
+            if !appearance_none {
+                return;
+            }
         }
 
         #[cfg(feature = "svg")]

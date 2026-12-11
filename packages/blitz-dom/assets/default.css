@@ -57,6 +57,7 @@ input {
 }
 
 select {
+    appearance: auto;
     display: inline-block;
     box-sizing: border-box;
     font-size: 13.333333px;
@@ -78,6 +79,7 @@ input[type="hidden" i] {
 
 input[type="checkbox" i],
 input[type="radio" i] {
+    appearance: auto;
     background: transparent;
 }
 

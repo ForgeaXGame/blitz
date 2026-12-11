@@ -335,6 +335,10 @@ impl LayoutPassState<'_> {
             }
         }
 
+        let appearance_none = node
+            .primary_styles()
+            .is_some_and(|s| s.clone_appearance() == style::values::specified::Appearance::None);
+
         match &mut node.data {
             NodeData::Text(data) => {
                 // With the new "inline context" architecture all text nodes should be wrapped in an "inline layout context"
@@ -465,7 +469,7 @@ impl LayoutPassState<'_> {
                             };
                             return output;
                         }
-                        Some("checkbox" | "radio") => {
+                        Some("checkbox" | "radio") if !appearance_none => {
                             let mut output = compute_leaf_layout(
                                 inputs,
                                 &node.layout_style(),
