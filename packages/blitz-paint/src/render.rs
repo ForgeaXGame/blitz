@@ -45,6 +45,33 @@ use peniko::{self, Fill, ImageData, ImageSampler};
 use style::values::generics::color::GenericColor;
 use taffy::Layout;
 
+/// Map CSS Compositing and Blending Level 1 `mix-blend-mode` to `peniko::BlendMode`.
+fn convert_mix_blend_mode(
+    mode: style::computed_values::mix_blend_mode::T,
+) -> peniko::BlendMode {
+    use peniko::{BlendMode, Compose, Mix};
+    use style::computed_values::mix_blend_mode::T as MixBlendMode;
+    match mode {
+        MixBlendMode::Normal => BlendMode::new(Mix::Normal, Compose::SrcOver),
+        MixBlendMode::Multiply => BlendMode::new(Mix::Multiply, Compose::SrcOver),
+        MixBlendMode::Screen => BlendMode::new(Mix::Screen, Compose::SrcOver),
+        MixBlendMode::Overlay => BlendMode::new(Mix::Overlay, Compose::SrcOver),
+        MixBlendMode::Darken => BlendMode::new(Mix::Darken, Compose::SrcOver),
+        MixBlendMode::Lighten => BlendMode::new(Mix::Lighten, Compose::SrcOver),
+        MixBlendMode::ColorDodge => BlendMode::new(Mix::ColorDodge, Compose::SrcOver),
+        MixBlendMode::ColorBurn => BlendMode::new(Mix::ColorBurn, Compose::SrcOver),
+        MixBlendMode::HardLight => BlendMode::new(Mix::HardLight, Compose::SrcOver),
+        MixBlendMode::SoftLight => BlendMode::new(Mix::SoftLight, Compose::SrcOver),
+        MixBlendMode::Difference => BlendMode::new(Mix::Difference, Compose::SrcOver),
+        MixBlendMode::Exclusion => BlendMode::new(Mix::Exclusion, Compose::SrcOver),
+        MixBlendMode::Hue => BlendMode::new(Mix::Hue, Compose::SrcOver),
+        MixBlendMode::Saturation => BlendMode::new(Mix::Saturation, Compose::SrcOver),
+        MixBlendMode::Color => BlendMode::new(Mix::Color, Compose::SrcOver),
+        MixBlendMode::Luminosity => BlendMode::new(Mix::Luminosity, Compose::SrcOver),
+        MixBlendMode::PlusLighter => BlendMode::new(Mix::Normal, Compose::Plus),
+    }
+}
+
 /// A view of the track positions reported by taffy in physical (left-to-right /
 /// top-to-bottom) order. Taffy reports tracks in logical order, which for RTL grid
 /// containers is physically reversed.
@@ -1165,6 +1192,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             raw_opacity
         };
         let has_opacity = opacity < 1.0;
+        let blend_mode = convert_mix_blend_mode(effects.mix_blend_mode);
+        let has_blend_mode = blend_mode != peniko::BlendMode::default();
 
         // `contain: paint` (and stronger values like `strict`/`content`) clips the element's
         // contents to its padding box. Paint containment does not apply to non-atomic inlines
@@ -1537,7 +1566,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     }
                 };
 
-                if backdrop_filter.is_some() && !has_opacity && filter.is_none() {
+                if backdrop_filter.is_some() && !has_opacity && !has_blend_mode && filter.is_none() {
                     // CSS Filter Effects Level 2: `backdrop-filter` is clipped strictly to the
                     // element's rounded border-box (`border-radius`), and does not clip
                     // overflowing `overflow: visible` descendants.
@@ -1556,12 +1585,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     );
                     paint_box_contents(&mut cx, scene);
                 } else if backdrop_filter.is_some() && filter_expansion_area == Rect::ZERO {
-                    // Combined `backdrop-filter` with `opacity` or non-expanding `filter`: keep
-                    // the rounded `border_box_path` clip so circular/pill elements never bleed a
-                    // rectangular backdrop halo.
-                    self.layer_manager.maybe_with_layer(
+                    // Combined `backdrop-filter` with `opacity`, `mix-blend-mode`, or non-expanding
+                    // `filter`: keep the rounded `border_box_path` clip so circular/pill elements
+                    // never bleed a rectangular backdrop halo.
+                    self.layer_manager.maybe_with_blended_layer(
                         scene,
                         true,
+                        blend_mode,
                         opacity,
                         Fill::NonZero,
                         cx.transform,
@@ -1574,11 +1604,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         },
                     );
                 } else {
-                    // Opacity/Filter layer if box has opacity or a filter.
+                    // Opacity/Blend/Filter layer if box has opacity, mix-blend-mode, or a filter.
                     // Clipped to border-box (expanded by foreground filter bounds).
-                    self.layer_manager.maybe_with_layer(
+                    self.layer_manager.maybe_with_blended_layer(
                         scene,
-                        has_opacity || filter.is_some() || backdrop_filter.is_some(),
+                        has_opacity || has_blend_mode || filter.is_some() || backdrop_filter.is_some(),
+                        blend_mode,
                         opacity,
                         Fill::NonZero,
                         cx.transform,
