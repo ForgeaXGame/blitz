@@ -2899,6 +2899,90 @@ impl BaseDocument {
         }
     }
 
+    /// Classify whether a `<canvas>` element is hidden, must be painted inline in CSS
+    /// painter's order, or may safely be promoted to an independent GPU layer drawn behind
+    /// the UI overlay.
+    pub fn canvas_promotion_state(&self, node_id: NodeId) -> CanvasPromotionState {
+        use style::computed_values::mix_blend_mode::T as MixBlendMode;
+        use style::computed_values::visibility::T as Visibility;
+        use style::values::computed::image::Image as StyloImage;
+        use style::values::generics::basic_shape::ClipPath;
+
+        let Some(node) = self.nodes.get(node_id) else {
+            return CanvasPromotionState::Hidden;
+        };
+        if !node.has_boxes() {
+            return CanvasPromotionState::Hidden;
+        }
+        let Some(self_style) = node.primary_styles() else {
+            return CanvasPromotionState::Hidden;
+        };
+        if self_style.clone_visibility() != Visibility::Visible {
+            return CanvasPromotionState::Hidden;
+        }
+        let self_effects = self_style.get_effects();
+        if self_effects.opacity <= 0.0 {
+            return CanvasPromotionState::Hidden;
+        }
+        let self_box = self_style.get_box();
+        let has_self_transform = !self_box.transform.0.is_empty()
+            || !matches!(
+                self_box.translate,
+                style::values::generics::transform::GenericTranslate::None
+            )
+            || !matches!(
+                self_box.scale,
+                style::values::generics::transform::GenericScale::None
+            )
+            || !matches!(
+                self_box.rotate,
+                style::values::generics::transform::GenericRotate::None
+            );
+        if self_effects.opacity < 1.0
+            || self_effects.mix_blend_mode != MixBlendMode::Normal
+            || !self_effects.filter.0.is_empty()
+            || !self_effects.backdrop_filter.0.is_empty()
+            || !matches!(self_style.get_svg().clip_path, ClipPath::None)
+            || has_self_transform
+        {
+            return CanvasPromotionState::Inline;
+        }
+
+        let mut current = node.flat_parent();
+        while let Some(ancestor_id) = current {
+            let ancestor = &self.nodes[ancestor_id];
+            if let Some(style) = ancestor.primary_styles() {
+                let effects = style.get_effects();
+                if effects.opacity <= 0.0 {
+                    return CanvasPromotionState::Hidden;
+                }
+                if effects.opacity < 1.0
+                    || effects.mix_blend_mode != MixBlendMode::Normal
+                    || !effects.filter.0.is_empty()
+                    || !effects.backdrop_filter.0.is_empty()
+                    || !matches!(style.get_svg().clip_path, ClipPath::None)
+                {
+                    return CanvasPromotionState::Inline;
+                }
+                let bg = style.get_background();
+                let current_color = style.clone_color();
+                let bg_color = bg.background_color.resolve_to_absolute(&current_color);
+                if bg_color.alpha > 0.0
+                    || bg
+                        .background_image
+                        .0
+                        .iter()
+                        .any(|img| !matches!(img, StyloImage::None))
+                {
+                    return CanvasPromotionState::Inline;
+                }
+            }
+            current = ancestor.flat_parent();
+        }
+
+        CanvasPromotionState::Promotable
+    }
+
     pub fn bump_paint_version_ancestors(&mut self, mut node_id: NodeId) {
         self.paint_generation = self.paint_generation.wrapping_add(1).max(1);
         let paint_gen = self.paint_generation;
@@ -4194,6 +4278,19 @@ impl BaseDocument {
 
         ranges
     }
+}
+
+/// Compositing eligibility of a `<canvas>` element relative to the UI overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasPromotionState {
+    /// Not visible (no boxes, `visibility != visible`, or `opacity <= 0`).
+    Hidden,
+    /// Visible, but CSS painter's order or visual effects (opaque ancestor
+    /// background, `opacity < 1`, filter, blend mode, clip-path, or transform)
+    /// require painting inline in the UI pass.
+    Inline,
+    /// Safe to promote to an independent hardware compositing layer behind the UI.
+    Promotable,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
