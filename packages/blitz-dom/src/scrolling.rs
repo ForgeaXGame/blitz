@@ -390,6 +390,7 @@ impl BaseDocument {
                     return false;
                 }
 
+                let zoom = f64::from(node.effective_zoom());
                 let metrics = (
                     node.scroll_width(),
                     node.scroll_height(),
@@ -406,8 +407,8 @@ impl BaseDocument {
                 self.bump_geometry_version_ancestors(node_id);
                 self.bump_paint_version_ancestors(node_id);
                 let event = BlitzScrollEvent {
-                    scroll_top: offset.y,
-                    scroll_left: offset.x,
+                    scroll_top: offset.y / zoom,
+                    scroll_left: offset.x / zoom,
                     scroll_width: metrics.0 as i32,
                     scroll_height: metrics.1 as i32,
                     client_width: metrics.2 as i32,
@@ -673,15 +674,31 @@ impl BaseDocument {
         amount: ScrollAmount,
         behavior: ScrollBehavior,
     ) {
-        if self.nodes.get(node_id).is_none() {
+        let Some(node) = self.nodes.get(node_id) else {
             return;
-        }
+        };
+        // Programmatic CSSOM View scroll coordinates are in unzoomed element CSS pixels,
+        // whereas internal layout/scroll offsets are stored in zoomed layout pixels.
+        let zoom = match self.canonical_scroll_target(ScrollTarget::Node(node_id)) {
+            ScrollTarget::Viewport => 1.0,
+            ScrollTarget::Node(_) => f64::from(node.effective_zoom()),
+        };
+        let scaled_amount = match amount {
+            ScrollAmount::To(p) => ScrollAmount::To(Point {
+                x: p.x * zoom,
+                y: p.y * zoom,
+            }),
+            ScrollAmount::By(p) => ScrollAmount::By(Point {
+                x: p.x * zoom,
+                y: p.y * zoom,
+            }),
+        };
 
         // TODO: dispatch `scroll` events for programmatic scrolls.
         self.scroll(
             ScrollRequest {
                 target: ScrollTarget::Node(node_id),
-                amount,
+                amount: scaled_amount,
                 overflow: ScrollOverflow::Clamp,
                 source: ScrollSource::Programmatic,
                 behavior,
@@ -762,8 +779,8 @@ impl BaseDocument {
                         let node = &self.nodes[id];
                         (
                             Some(id),
-                            f64::from(node.client_width()),
-                            f64::from(node.client_height()),
+                            f64::from(node.layout_client_width()),
+                            f64::from(node.layout_client_height()),
                         )
                     }
                 };

@@ -2059,6 +2059,28 @@ impl Node {
         *self.scroll_offset()
     }
 
+    /// Effective cumulative CSS `zoom` factor on this node (W3C CSS Viewport 1).
+    ///
+    /// Stylo scales computed lengths by `effective_zoom` before passing styles to Taffy, so
+    /// Taffy layout coordinates and internal scroll offsets are in zoomed layout pixels while
+    /// CSSOM View box/scroll metrics (`client*`, `scroll*`) are reported in unzoomed CSS pixels.
+    #[inline]
+    pub fn effective_zoom(&self) -> f32 {
+        self.primary_styles()
+            .map_or(1.0, |styles| styles.effective_zoom.value())
+            .max(f32::EPSILON)
+    }
+
+    /// Scroll position in unzoomed CSSOM View CSS pixels (`element.scrollLeft` / `scrollTop`).
+    pub fn scroll_position_css(&self) -> crate::Point<f64> {
+        let pos = self.scroll_position();
+        let zoom = f64::from(self.effective_zoom());
+        crate::Point {
+            x: pos.x / zoom,
+            y: pos.y / zoom,
+        }
+    }
+
     /// The same editor viewport used by text clipping, caret reveal and scrolling.
     pub fn text_input_viewport_size(&self) -> taffy::Size<f32> {
         let layout = self.final_layout();
@@ -2071,23 +2093,8 @@ impl Node {
         }
     }
 
-    pub fn client_left(&self) -> f32 {
-        let layout = self.final_layout();
-        let inline_padding = self
-            .element_data()
-            .and_then(|element| element.text_input_data())
-            .filter(|input| !input.is_multiline)
-            .map_or(0.0, |_| layout.padding.left);
-        layout.border.left + inline_padding
-    }
-
-    pub fn client_top(&self) -> f32 {
-        self.final_layout().border.top
-    }
-
-    /// Single-line inputs clip at the inline content edge; their block client
-    /// area and ordinary elements retain the padding box (CSSWG issue 13502).
-    pub fn client_width(&self) -> f32 {
+    /// Padding-box width in zoomed layout coordinates (for internal layout/scroll geometry).
+    pub(crate) fn layout_client_width(&self) -> f32 {
         let layout = self.final_layout();
         if self
             .element_data()
@@ -2099,17 +2106,44 @@ impl Node {
         layout.size.width - layout.border.left - layout.border.right - layout.scrollbar_size.width
     }
 
-    /// CSSOM View's `clientHeight`: the height of the padding box (border box minus
-    /// borders and scrollbar)
-    pub fn client_height(&self) -> f32 {
+    /// Padding-box height in zoomed layout coordinates (for internal layout/scroll geometry).
+    pub(crate) fn layout_client_height(&self) -> f32 {
         let layout = self.final_layout();
         layout.size.height - layout.border.top - layout.border.bottom - layout.scrollbar_size.height
     }
 
+    pub fn client_left(&self) -> f32 {
+        let layout = self.final_layout();
+        let inline_padding = self
+            .element_data()
+            .and_then(|element| element.text_input_data())
+            .filter(|input| !input.is_multiline)
+            .map_or(0.0, |_| layout.padding.left);
+        (layout.border.left + inline_padding) / self.effective_zoom()
+    }
+
+    pub fn client_top(&self) -> f32 {
+        self.final_layout().border.top / self.effective_zoom()
+    }
+
+    /// Single-line inputs clip at the inline content edge; their block client
+    /// area and ordinary elements retain the padding box (CSSWG issue 13502).
+    /// Unzoomed by `effective_zoom` per W3C CSS Viewport 1.
+    pub fn client_width(&self) -> f32 {
+        self.layout_client_width() / self.effective_zoom()
+    }
+
+    /// CSSOM View's `clientHeight`: the height of the padding box (border box minus
+    /// borders and scrollbar), unzoomed by `effective_zoom` per W3C CSS Viewport 1.
+    pub fn client_height(&self) -> f32 {
+        self.layout_client_height() / self.effective_zoom()
+    }
+
     /// CSSOM View's `scrollWidth`: the width of the node's content, including
-    /// content not visible due to overflow
+    /// content not visible due to overflow, unzoomed by `effective_zoom`.
     pub fn scroll_width(&self) -> f32 {
-        if let Some(input) = self
+        let zoom = self.effective_zoom();
+        let layout_w = if let Some(input) = self
             .element_data()
             .and_then(|element| element.text_input_data())
         {
@@ -2121,42 +2155,49 @@ impl Node {
                 let decoration = self
                     .number_stepper_rect()
                     .map_or(0.0, |rect| rect.width() as f32);
-                return self.client_width().max(text + decoration);
+                self.layout_client_width().max(text + decoration)
+            } else {
+                // The editor owns wrapped text. Its intrinsic child measurement is
+                // not horizontal overflow of the authored textarea viewport.
+                let text = input
+                    .editor
+                    .try_layout()
+                    .map_or(0.0, |layout| layout.full_width() / layout.scale());
+                let padding = self.final_layout().padding;
+                self.layout_client_width()
+                    .max(text + padding.left + padding.right)
             }
-            // The editor owns wrapped text. Its intrinsic child measurement is
-            // not horizontal overflow of the authored textarea viewport.
-            let text = input
-                .editor
-                .try_layout()
-                .map_or(0.0, |layout| layout.full_width() / layout.scale());
-            let padding = self.final_layout().padding;
-            return self.client_width().max(text + padding.left + padding.right);
-        }
-        self.client_width()
-            .max(self.final_layout().scrollable_overflow_rect.right)
+        } else {
+            self.layout_client_width()
+                .max(self.final_layout().scrollable_overflow_rect.right)
+        };
+        layout_w / zoom
     }
 
     /// CSSOM View's `scrollHeight`: the height of the node's content, including
-    /// content not visible due to overflow
+    /// content not visible due to overflow, unzoomed by `effective_zoom`.
     pub fn scroll_height(&self) -> f32 {
-        if let Some(input) = self
+        let zoom = self.effective_zoom();
+        let layout_h = if let Some(input) = self
             .element_data()
             .and_then(|element| element.text_input_data())
         {
             if !input.is_multiline {
-                return self.client_height();
+                self.layout_client_height()
+            } else {
+                let text = input
+                    .editor
+                    .try_layout()
+                    .map_or(0.0, |layout| layout.height() / layout.scale());
+                let padding = self.final_layout().padding;
+                self.layout_client_height()
+                    .max(text + padding.top + padding.bottom)
             }
-            let text = input
-                .editor
-                .try_layout()
-                .map_or(0.0, |layout| layout.height() / layout.scale());
-            let padding = self.final_layout().padding;
-            return self
-                .client_height()
-                .max(text + padding.top + padding.bottom);
-        }
-        self.client_height()
-            .max(self.final_layout().scrollable_overflow_rect.bottom)
+        } else {
+            self.layout_client_height()
+                .max(self.final_layout().scrollable_overflow_rect.bottom)
+        };
+        layout_h / zoom
     }
 
     /// Does the node generate any boxes? (e.g. `getClientRects()` returns an empty
