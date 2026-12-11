@@ -323,21 +323,12 @@ fn classify_flow_children(
     classification: &mut FlowClassification,
 ) {
     let node = &doc.nodes[container_node_id];
-    // ::before/::after pseudos with display:contents are transparent for box
-    // generation, so their children (e.g. generated text) participate in the
-    // container's formatting context and vote in the classification. Pseudos
-    // with any other display value generate their own box, which every
-    // construction arm already pushes explicitly, so they cast no vote.
-    let pseudo_ids = node
-        .before()
-        .into_iter()
-        .chain(node.after())
-        .filter(|pe_id| {
-            let display = doc.nodes[*pe_id]
-                .display_style()
-                .unwrap_or(Display::inline());
-            matches!(display.inside(), DisplayInside::Contents)
-        });
+    // ::before/::after pseudo-elements participate in the container's formatting
+    // context just like DOM children (CSS2 §9.2.1.1 / CSS Pseudo-Elements 4):
+    // e.g. a `display: block` ::after next to inline text forces block formatting
+    // (anonymous block wrapper around the text + block box for ::after), while
+    // out-of-flow or `display: none` pseudos are ignored by the loop below.
+    let pseudo_ids = node.before().into_iter().chain(node.after());
     let child_ids = node.flat_children().iter().copied().chain(pseudo_ids);
     for child_id in child_ids {
         let child = &doc.nodes[child_id];
