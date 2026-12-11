@@ -872,7 +872,7 @@ impl Node {
 
     pub fn text_input_v_centering_offset(&self, scale: f64) -> f64 {
         // For single-line inputs, add an offset to vertically center the text input layout
-        // within the content box of it's node.
+        // within the content box of its node.
         if let Some(input_data) = self
             .data
             .downcast_element()
@@ -880,7 +880,17 @@ impl Node {
         {
             if !input_data.is_multiline {
                 let content_box_height = self.final_layout().content_box_height();
-                let input_height = input_data.editor.try_layout().unwrap().height() / scale as f32;
+                let input_height = if input_data.editor.raw_text().is_empty() {
+                    input_data
+                        .placeholder_layout
+                        .as_deref()
+                        .map(|layout| layout.height() / scale as f32)
+                        .unwrap_or_else(|| {
+                            input_data.editor.try_layout().unwrap().height() / scale as f32
+                        })
+                } else {
+                    input_data.editor.try_layout().unwrap().height() / scale as f32
+                };
                 let y_offset = ((content_box_height - input_height) / 2.0).max(0.0);
 
                 return y_offset as f64;
@@ -888,6 +898,63 @@ impl Node {
         }
 
         0.0
+    }
+
+    /// Horizontal offset in CSS pixels for single-line `<input>` `text-align` (`center`/`right`/`end`).
+    /// Only applies when the text fits inside the available content width; overflowing inputs keep
+    /// start-aligned scrolling driven by `scroll_offset`.
+    pub fn text_input_h_alignment_offset(&self, scale: f64, text_width_device_px: f32) -> f64 {
+        use style::computed_values::direction::T as Direction;
+        use style::values::specified::TextAlignKeyword;
+
+        let Some(input_data) = self
+            .data
+            .downcast_element()
+            .and_then(|el| el.text_input_data())
+        else {
+            return 0.0;
+        };
+        if input_data.is_multiline || input_data.scroll_offset > 0.0 {
+            return 0.0;
+        }
+        let Some(styles) = self.primary_styles() else {
+            return 0.0;
+        };
+
+        let mut avail_width = self.final_layout().content_box_width();
+        if let Some(stepper) = self.number_stepper_rect() {
+            let content_right = self.final_layout().border.left
+                + self.final_layout().padding.left
+                + avail_width;
+            let clipped = (content_right as f64 - stepper.x0).max(0.0) as f32;
+            avail_width = (avail_width - clipped).max(0.0);
+        }
+        let text_width = text_width_device_px / scale as f32;
+        let remaining = (avail_width - text_width).max(0.0) as f64;
+        if remaining <= 0.0 {
+            return 0.0;
+        }
+
+        let is_rtl = styles.clone_direction() == Direction::Rtl;
+        match styles.clone_text_align() {
+            TextAlignKeyword::Center | TextAlignKeyword::MozCenter => remaining * 0.5,
+            TextAlignKeyword::Right | TextAlignKeyword::MozRight => remaining,
+            TextAlignKeyword::End => {
+                if is_rtl {
+                    0.0
+                } else {
+                    remaining
+                }
+            }
+            TextAlignKeyword::Start => {
+                if is_rtl {
+                    remaining
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        }
     }
 }
 

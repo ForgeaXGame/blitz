@@ -1955,11 +1955,27 @@ impl ElementCx<'_, '_> {
     fn draw_text_input_text(&self, scene: &mut impl PaintScene, pos: Point) {
         // Render the text in text inputs
         if let Some(input_data) = self.text_input {
-            // For single-line inputs, add an offset to vertically center the text input layout
-            // within the content box of it's node.
+            let is_empty = input_data.editor.raw_text().is_empty();
+            let active_width = if is_empty {
+                input_data
+                    .placeholder_layout
+                    .as_deref()
+                    .map(|l| l.width())
+                    .unwrap_or(0.0)
+            } else {
+                input_data
+                    .editor
+                    .try_layout()
+                    .map(|l| l.width())
+                    .unwrap_or(0.0)
+            };
+            // For single-line inputs, vertically center the text and apply horizontal `text-align`.
             let y_offset = self.node.text_input_v_centering_offset(self.scale);
+            let x_offset = self
+                .node
+                .text_input_h_alignment_offset(self.scale, active_width);
             let pos = Point {
-                x: pos.x,
+                x: pos.x + x_offset,
                 y: pos.y + y_offset,
             };
 
@@ -1981,6 +1997,44 @@ impl ElementCx<'_, '_> {
                 let mut clip = self.frame.content_box;
                 clip.x1 = stepper.x0 * self.scale;
                 scene.push_clip_layer(Fill::NonZero, self.transform, &clip);
+            }
+            if is_empty
+                && let Some(placeholder) = input_data.placeholder_layout.as_deref()
+            {
+                let placeholder_color = if let Some((color, opacity)) =
+                    self.context.dom.placeholder_color(self.node.id)
+                {
+                    let c = color.as_srgb_color();
+                    c.with_alpha(c.components[3] * opacity)
+                } else {
+                    let c = self.style.get_inherited_text().color.as_srgb_color();
+                    c.with_alpha(c.components[3] * 0.54)
+                };
+                for line in placeholder.lines() {
+                    for item in line.items() {
+                        let parley::PositionedLayoutItem::GlyphRun(glyphs) = item else {
+                            continue;
+                        };
+                        let run = glyphs.run();
+                        scene.draw_glyphs(
+                            run.font(),
+                            run.font_size(),
+                            true,
+                            bytemuck::cast_slice(run.normalized_coords()),
+                            Vec2::ZERO,
+                            Fill::NonZero,
+                            &anyrender::Paint::from(placeholder_color),
+                            1.0,
+                            transform,
+                            None,
+                            glyphs.positioned_glyphs().map(|glyph| anyrender::Glyph {
+                                id: glyph.id as _,
+                                x: glyph.x,
+                                y: glyph.y,
+                            }),
+                        );
+                    }
+                }
             }
             if self.node.is_focussed() {
                 // Render selection/caret
@@ -2011,16 +2065,18 @@ impl ElementCx<'_, '_> {
             }
 
             // Render text
-            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
-            crate::text::stroke_text(
-                scene,
-                input_data.editor.try_layout().unwrap().lines(),
-                self.context.dom,
-                transform,
-                self.scale,
-                self.node.id,
-                &mut draw_text_context,
-            );
+            if !is_empty {
+                let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+                crate::text::stroke_text(
+                    scene,
+                    input_data.editor.try_layout().unwrap().lines(),
+                    self.context.dom,
+                    transform,
+                    self.scale,
+                    self.node.id,
+                    &mut draw_text_context,
+                );
+            }
             if self.node.is_focussed() {
                 // Selected text uses the native highlight foreground independently
                 // of the author's normal input color.

@@ -505,10 +505,15 @@ impl BaseDocument {
                     dirty_nodes.push(id);
                 }
             } else if let Some(input) = element.text_input_data_mut() {
+                let has_placeholder = input.placeholder_layout.is_some();
                 input.editor.set_scale(scale);
                 let mut font_ctx = font_ctx.lock().unwrap();
                 input.editor.refresh_layout(&mut font_ctx, layout_ctx);
-                node.insert_damage(ONLY_RELAYOUT);
+                node.insert_damage(if has_placeholder {
+                    CONSTRUCT_FC
+                } else {
+                    ONLY_RELAYOUT
+                });
                 dirty_nodes.push(id);
             }
         }

@@ -871,23 +871,29 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId) {
 
     let element = &mut node.data.downcast_element_mut().unwrap();
 
+    let placeholder_text = element
+        .attr(local_name!("placeholder"))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let SpecialElementData::TextInput(text_input_data) = &mut element.special_data else {
         unreachable!();
     };
 
+    let scale = doc.viewport.scale_f64() as f32;
     let editor = &mut text_input_data.editor;
-    editor.set_scale(doc.viewport.scale_f64() as f32);
+    editor.set_scale(scale);
     editor.set_width(None);
 
     let styles = editor.edit_styles();
     styles.retain(|_| false);
-    styles.insert(StyleProperty::FontFamily(parley_style.font_family));
+    styles.insert(StyleProperty::FontFamily(parley_style.font_family.clone()));
     styles.insert(StyleProperty::FontSize(parley_style.font_size));
     styles.insert(StyleProperty::FontWidth(parley_style.font_width));
     styles.insert(StyleProperty::FontStyle(parley_style.font_style));
     styles.insert(StyleProperty::FontWeight(parley_style.font_weight));
-    styles.insert(StyleProperty::FontVariations(parley_style.font_variations));
-    styles.insert(StyleProperty::FontFeatures(parley_style.font_features));
+    styles.insert(StyleProperty::FontVariations(parley_style.font_variations.clone()));
+    styles.insert(StyleProperty::FontFeatures(parley_style.font_features.clone()));
     styles.insert(StyleProperty::LineHeight(parley_style.line_height));
     styles.insert(StyleProperty::WordSpacing(parley_style.word_spacing));
     styles.insert(StyleProperty::LetterSpacing(parley_style.letter_spacing));
@@ -901,7 +907,19 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId) {
     editor.set_alignment(alignment);
     editor.set_base_direction(base_direction);
 
-    editor.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
+    let mut font_ctx = doc.font_ctx.lock().unwrap();
+    editor.refresh_layout(&mut font_ctx, &mut doc.layout_ctx);
+
+    text_input_data.placeholder_layout = placeholder_text.map(|placeholder| {
+        let mut builder = doc
+            .layout_ctx
+            .tree_builder(&mut font_ctx, scale, true, &parley_style);
+        builder.set_base_direction(base_direction);
+        builder.push_text(&placeholder);
+        let (mut layout, _) = builder.build();
+        layout.break_all_lines(None);
+        Box::new(layout)
+    });
 }
 
 fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: NodeId) {
