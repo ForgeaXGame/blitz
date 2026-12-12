@@ -1950,13 +1950,14 @@ impl ElementCx<'_, '_> {
             let layout_scale = f64::from(text_layout.layout.scale()).max(1e-6);
             let layout_transform = transform * Affine::scale(self.scale / layout_scale);
 
-            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
+            // Render inline element backgrounds and borders (e.g. `<mark>`, `<span style="background: ...; padding: ...; border-radius: ...">`)
             // behind the text and selection highlight.
             crate::text::draw_inline_backgrounds(
                 scene,
                 text_layout.layout.lines(),
                 self.context.dom,
                 layout_transform,
+                layout_scale,
                 self.node.id,
             );
 
@@ -2788,5 +2789,72 @@ mod backdrop_clip_tests {
         assert!((translation.x - 6.0).abs() < 1e-3);
         assert!((translation.y - 10.0).abs() < 1e-3);
         assert!((std_dev - 10.0).abs() < 1e-3, "expected blur(10) * scale(2) * 0.5 = 10.0, got {std_dev}");
+    }
+
+    #[test]
+    fn inline_fragment_paints_ancestor_background_padding_border_and_radius() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        doc.add_user_agent_stylesheet("html, body, p { display: block; } mark, span { display: inline; }");
+        let root_id = doc.root_node().id;
+        let style_attr = |v: &str| Attribute {
+            name: qual_name!("style"),
+            value: v.to_string(),
+        };
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html", html), vec![]);
+        let body = m.create_element(qual_name!("body", html), vec![style_attr("margin:0")]);
+        let p = m.create_element(
+            qual_name!("p", html),
+            vec![style_attr("margin:0;padding:20px;font-size:16px;line-height:24px;")],
+        );
+        let mark = m.create_element(
+            qual_name!("mark", html),
+            vec![style_attr(
+                "background:#ffff00;padding:2px 6px;border:2px solid #cc0000;border-radius:6px;",
+            )],
+        );
+        let span = m.create_element(
+            qual_name!("span", html),
+            vec![style_attr("background:#00ff00;")],
+        );
+        let txt = m.create_text_node("hello");
+        m.append_children(span, &[txt]);
+        m.append_children(mark, &[span]);
+        m.append_children(p, &[mark]);
+        m.append_children(body, &[p]);
+        m.append_children(html, &[body]);
+        m.append_children(root_id, &[html]);
+        drop(m);
+        doc.resolve(0.0);
+
+        let mut scene = RecordingScene::default();
+        crate::paint_scene(&mut scene, &mut doc, 1.0, 400, 300, 0, 0);
+
+        // We should record at least the outer `<mark>` background + border fills and the inner `<span>` background fill.
+        let fills: Vec<Rect> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                RecordedOp::Fill { bounds } if bounds.width() > 10.0 && bounds.height() > 10.0 => {
+                    Some(*bounds)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            fills.len() >= 3,
+            "expected outer mark background, border, and inner span background fills, got {:?}",
+            fills
+        );
+        // Outer mark background includes 6px horizontal padding + 2px border on each side, so it must be wider than inner span.
+        let outer_w = fills[0].width();
+        let inner_w = fills.last().unwrap().width();
+        assert!(
+            outer_w > inner_w + 10.0,
+            "expected outer mark box ({outer_w}) to expand for padding+border beyond inner span ({inner_w})"
+        );
     }
 }
