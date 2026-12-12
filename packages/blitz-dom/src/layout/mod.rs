@@ -751,30 +751,135 @@ impl LayoutPassState<'_> {
                     return output;
                 }
 
-                if node.flags.is_inline_root() {
-                    return self.compute_inline_layout(dom_node_id(node_id), inputs, block_ctx);
+                let is_button = node.element_data().is_some_and(|el| {
+                    el.name.local == local_name!("button") || el.is_button_input()
+                });
+                let display = node.taffy_display();
+
+                let mut output = if node.flags.is_inline_root() {
+                    self.compute_inline_layout(dom_node_id(node_id), inputs, block_ctx)
+                } else {
+                    // The default CSS file will set
+                    match display {
+                        Display::Block => compute_block_layout(self, node_id, inputs, block_ctx),
+                        Display::FlowRoot => compute_block_layout(self, node_id, inputs, None),
+                        Display::Flex => {
+                            #[cfg(feature = "writing-mode")]
+                            {
+                                self.current_align_axis_is_inline = node.is_column_flex_container();
+                            }
+                            compute_flexbox_layout(self, node_id, inputs)
+                        }
+                        Display::Grid => compute_grid_layout(self, node_id, inputs),
+                        Display::None => taffy::LayoutOutput::HIDDEN,
+                    }
+                };
+
+                // WHATWG HTML §15.4.4 / Blink LayoutButton / Gecko nsHTMLButtonControlFrame:
+                // An auto-height button (`<button>` or `<input type="button|submit|reset">`)
+                // with empty content preserves a single-line strut height and centered baseline
+                // rather than collapsing its content height to 0.
+                if is_button && display != Display::None {
+                    self.apply_empty_button_strut(node_id, inputs, &mut output);
                 }
 
-                // The default CSS file will set
-                match node.taffy_display() {
-                    Display::Block => compute_block_layout(self, node_id, inputs, block_ctx),
-                    Display::FlowRoot => compute_block_layout(self, node_id, inputs, None),
-                    Display::Flex => {
-                        #[cfg(feature = "writing-mode")]
-                        {
-                            self.current_align_axis_is_inline = node.is_column_flex_container();
-                        }
-                        compute_flexbox_layout(self, node_id, inputs)
-                    }
-                    Display::Grid => compute_grid_layout(self, node_id, inputs),
-                    Display::None => taffy::LayoutOutput::HIDDEN,
-                }
+                output
             }
             NodeData::Document(_) | NodeData::DocumentFragment(_) => {
                 compute_block_layout(self, node_id, inputs, None)
             }
 
             _ => taffy::LayoutOutput::HIDDEN,
+        }
+    }
+
+    fn apply_empty_button_strut(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        output: &mut taffy::tree::LayoutOutput,
+    ) {
+        if inputs.known_dimensions.height.is_some() {
+            return;
+        }
+        let dom_id = dom_node_id(node_id);
+        let (pb, box_sizing, max_h, font_style) = {
+            let node = &self.nodes[dom_id];
+            let style = node.layout_style();
+            if style
+                .size()
+                .height
+                .maybe_resolve(inputs.parent_size.height, resolve_calc_value)
+                .is_some()
+            {
+                return;
+            }
+            let pb = style
+                .padding()
+                .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
+                + style
+                    .border()
+                    .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+            let max_h = style
+                .max_size()
+                .height
+                .maybe_resolve(inputs.parent_size.height, resolve_calc_value);
+            let font_style = node.primary_styles().map(|s| s.clone());
+            (pb, style.box_sizing(), max_h, font_style)
+        };
+
+        let pb_v = pb.vertical_axis_sum();
+        if output.size.height > pb_v + 0.01 {
+            return;
+        }
+        let Some(style) = font_style.as_ref() else {
+            return;
+        };
+
+        let (line_height, baseline) = {
+            let doc = &mut *self.doc;
+            let text_style = crate::stylo_to_parley::style(dom_id, style);
+            let scale = doc.viewport.scale();
+            let mut fonts = doc.font_ctx.lock().unwrap();
+            let builder = doc
+                .layout_ctx
+                .tree_builder(&mut fonts, scale, true, &text_style);
+            let mut strut = builder.build().0;
+            strut.break_all_lines(None);
+            (
+                strut.height() / scale,
+                strut
+                    .lines()
+                    .next()
+                    .map_or(0.0, |line| line.metrics().baseline / scale),
+            )
+        };
+
+        let mut target_height = pb_v + line_height;
+        if let Some(max_h) = max_h {
+            let max_border_h = if box_sizing == taffy::BoxSizing::ContentBox {
+                max_h + pb_v
+            } else {
+                max_h.max(pb_v)
+            };
+            target_height = target_height.min(max_border_h);
+        }
+        if target_height <= output.size.height {
+            return;
+        }
+
+        output.size.height = target_height;
+        if output.baselines.first.is_none() {
+            let content_h = (target_height - pb_v).max(0.0);
+            let bl = pb.top + (content_h - line_height) * 0.5 + baseline;
+            output.baselines = taffy::Baselines {
+                first: Some(bl),
+                last: Some(bl),
+            };
+        }
+        if inputs.run_mode == RunMode::PerformLayout {
+            let layout = self.nodes[dom_id].unrounded_layout_mut();
+            layout.size.height = target_height;
         }
     }
 }
@@ -1228,5 +1333,108 @@ mod tests {
         assert!(narrow.size.height > 32.0);
         taffy::compute_root_layout(&mut tree, taffy_node_id(html), available_space);
         assert_eq!(line_count(&tree), 1);
+    }
+
+    #[test]
+    fn empty_button_and_input_button_preserve_single_line_strut_height() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            font_ctx: Some(crate::build_single_font_ctx(include_bytes!(
+                "../../tests/fonts/dejavu-sans-ascii.ttf"
+            ))),
+            ..Default::default()
+        });
+        let document = doc.root_node().id;
+        let attr = |name: &str, value: &str| Attribute {
+            name: markup5ever::QualName::new(
+                None,
+                markup5ever::ns!(),
+                markup5ever::LocalName::from(name),
+            ),
+            value: value.to_string(),
+        };
+        let (empty_input_btn, labeled_input_btn, empty_btn, labeled_btn, fixed_empty_btn) = {
+            let mut dom = doc.mutate();
+            let html = dom.create_element(qual_name!("html", html), vec![]);
+            let body = dom.create_element(qual_name!("body", html), vec![]);
+            let empty_input_btn = dom.create_element(
+                qual_name!("input", html),
+                vec![
+                    attr("type", "button"),
+                    attr("style", "font: 12px 'DejaVu Sans'; padding: 7px 13px; border: 1px solid #000"),
+                ],
+            );
+            let labeled_input_btn = dom.create_element(
+                qual_name!("input", html),
+                vec![
+                    attr("type", "button"),
+                    attr("value", "Click"),
+                    attr("style", "font: 12px 'DejaVu Sans'; padding: 7px 13px; border: 1px solid #000"),
+                ],
+            );
+            let empty_btn = dom.create_element(
+                qual_name!("button", html),
+                vec![attr(
+                    "style",
+                    "font: 12px 'DejaVu Sans'; padding: 7px 13px; border: 1px solid #000",
+                )],
+            );
+            let labeled_btn = dom.create_element(
+                qual_name!("button", html),
+                vec![attr(
+                    "style",
+                    "font: 12px 'DejaVu Sans'; padding: 7px 13px; border: 1px solid #000",
+                )],
+            );
+            let btn_text = dom.create_text_node("Click");
+            dom.append_children(labeled_btn, &[btn_text]);
+            let fixed_empty_btn = dom.create_element(
+                qual_name!("button", html),
+                vec![attr(
+                    "style",
+                    "font: 12px 'DejaVu Sans'; height: 10px; padding: 0; border: 0",
+                )],
+            );
+            dom.append_children(
+                body,
+                &[
+                    empty_input_btn,
+                    labeled_input_btn,
+                    empty_btn,
+                    labeled_btn,
+                    fixed_empty_btn,
+                ],
+            );
+            dom.append_children(html, &[body]);
+            dom.append_children(document, &[html]);
+            (
+                empty_input_btn,
+                labeled_input_btn,
+                empty_btn,
+                labeled_btn,
+                fixed_empty_btn,
+            )
+        };
+
+        doc.resolve(0.0);
+
+        let h_empty_in = doc.get_client_bounding_rect(empty_input_btn).unwrap().height;
+        let h_labeled_in = doc.get_client_bounding_rect(labeled_input_btn).unwrap().height;
+        let h_empty_btn = doc.get_client_bounding_rect(empty_btn).unwrap().height;
+        let h_labeled_btn = doc.get_client_bounding_rect(labeled_btn).unwrap().height;
+        let h_fixed = doc.get_client_bounding_rect(fixed_empty_btn).unwrap().height;
+
+        assert!(
+            (h_empty_in - h_labeled_in).abs() < 0.5,
+            "empty <input type=button> height {h_empty_in} should match labeled {h_labeled_in}"
+        );
+        assert!(
+            (h_empty_btn - h_labeled_btn).abs() < 0.5,
+            "empty <button> height {h_empty_btn} should match labeled {h_labeled_btn}"
+        );
+        assert!(
+            (h_fixed - 10.0).abs() < 0.1,
+            "explicit height: 10px on empty <button> must be preserved (got {h_fixed})"
+        );
     }
 }
