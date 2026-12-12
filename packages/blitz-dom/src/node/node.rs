@@ -1567,15 +1567,6 @@ impl Node {
             *scrollbar = Some(sb);
         }
 
-        let content_box_offset = taffy::Point {
-            x: self.final_layout().padding.left + self.final_layout().border.left,
-            y: self.final_layout().padding.top + self.final_layout().border.top,
-        };
-        if self.flags.is_inline_root() {
-            x -= content_box_offset.x;
-            y -= content_box_offset.y;
-        }
-
         // Positive z_index hoisted children
         if let Some(hoisted) = &self.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
@@ -1592,19 +1583,15 @@ impl Node {
             }
         }
 
-        // Call `.hit()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id).
+        // Call `.hit()` on each child in turn. All children (including in-flow
+        // inline boxes inside an inline root) store `layout.location` relative
+        // to this node's border box.
         for child_id in self.paint_children.borrow().iter().flatten().rev() {
             let child = self.with(*child_id);
             let child_position = child.taffy_position();
             let mut child_x = x;
             let mut child_y = y;
             if child_position.is_out_of_flow() {
-                // Out-of-flow children's layout location is relative to this node's
-                // border box, so undo the inline-root content-box offset applied above
-                if self.flags.is_inline_root() {
-                    child_x += content_box_offset.x;
-                    child_y += content_box_offset.y;
-                }
                 if child.skipped_overflow_clips(self.id).any(|(clip, origin)| {
                     clip.overflow_excludes_point(child_x - origin.x, child_y - origin.y)
                 }) {
@@ -1635,9 +1622,13 @@ impl Node {
             }
         }
 
-        // Inline children
+        // Inline glyph runs live in the inline root's content-box coordinates.
         if self.flags.is_inline_root() {
-            if let Some(hit) = self.hit_test_inline_glyph_runs(x, y, pointer_events_none) {
+            let content_x = x - (self.final_layout().padding.left + self.final_layout().border.left);
+            let content_y = y - (self.final_layout().padding.top + self.final_layout().border.top);
+            if let Some(hit) =
+                self.hit_test_inline_glyph_runs(content_x, content_y, pointer_events_none)
+            {
                 return Some(hit);
             }
         }

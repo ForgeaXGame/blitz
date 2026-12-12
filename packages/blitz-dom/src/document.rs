@@ -4353,7 +4353,23 @@ impl BaseDocument {
         let hit = self.hit(x, y)?;
         let hit_node = self.get_node(hit.node_id)?;
         let inline_root = hit_node.inline_root_ancestor()?;
-        let byte_offset = inline_root.text_offset_at_point(hit.x, hit.y)?;
+        let (content_x, content_y) = if hit.is_text {
+            (hit.x, hit.y)
+        } else if hit.node_id == inline_root.id {
+            let layout = inline_root.final_layout();
+            (
+                hit.x - (layout.padding.left + layout.border.left),
+                hit.y - (layout.padding.top + layout.border.top),
+            )
+        } else {
+            let root_pos = inline_root.absolute_position(0.0, 0.0);
+            let layout = inline_root.final_layout();
+            (
+                x - root_pos.x - (layout.padding.left + layout.border.left),
+                y - root_pos.y - (layout.padding.top + layout.border.top),
+            )
+        };
+        let byte_offset = inline_root.text_offset_at_point(content_x, content_y)?;
         Some((inline_root.id, byte_offset))
     }
 
@@ -5036,6 +5052,85 @@ mod hover_state_tests {
 
         let hit = doc.hit(hit_x, hit_y).expect("expected hit on outside marker");
         assert_eq!(hit.node_id, li);
+    }
+
+    /// Regression test: in-flow inline-box children (such as `<input type="radio">`
+    /// and `<input type="checkbox">`) inside a padded/bordered inline-root container
+    /// already have border-box-relative `layout.location`. `Node::hit_inner` must
+    /// not subtract `padding + border` before recursing into `paint_children`,
+    /// otherwise hit testing shifts inline-box children by `+(padding + border)`.
+    #[test]
+    fn padded_inline_root_hits_inline_box_children_without_offset() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let attr = |name: crate::QualName, value: &str| Attribute {
+            name,
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body", html),
+            vec![attr(qual_name!("style"), "margin:0")],
+        );
+        let card = mutator.create_element(
+            qual_name!("div", html),
+            vec![attr(
+                qual_name!("style"),
+                "width:240px;padding:12px 16px;border:4px solid #000;box-sizing:border-box;",
+            )],
+        );
+        let radio = mutator.create_element(
+            qual_name!("input", html),
+            vec![attr(qual_name!("type"), "radio")],
+        );
+        let label = mutator.create_text_node(" Choice ");
+        let checkbox = mutator.create_element(
+            qual_name!("input", html),
+            vec![attr(qual_name!("type"), "checkbox")],
+        );
+        let trailing = mutator.create_text_node(" End");
+        mutator.append_children(card, &[radio, label, checkbox, trailing]);
+        mutator.append_children(body, &[card]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        let radio_rect = doc
+            .get_client_bounding_rect(radio)
+            .expect("radio rect should exist");
+        let checkbox_rect = doc
+            .get_client_bounding_rect(checkbox)
+            .expect("checkbox rect should exist");
+
+        // Center of radio must hit radio (not card).
+        let rx = (radio_rect.x + radio_rect.width * 0.5) as f32;
+        let ry = (radio_rect.y + radio_rect.height * 0.5) as f32;
+        let radio_hit = doc.hit(rx, ry).expect("expected hit on radio center");
+        assert_eq!(radio_hit.node_id, radio);
+
+        // Center of checkbox must hit checkbox.
+        let cx = (checkbox_rect.x + checkbox_rect.width * 0.5) as f32;
+        let cy = (checkbox_rect.y + checkbox_rect.height * 0.5) as f32;
+        let checkbox_hit = doc.hit(cx, cy).expect("expected hit on checkbox center");
+        assert_eq!(checkbox_hit.node_id, checkbox);
+
+        // Point shifted by +(padding + border) = (+20, +16) from radio center must NOT hit radio.
+        let shifted = doc.hit(rx + 20.0, ry + 16.0);
+        assert_ne!(shifted.map(|h| h.node_id), Some(radio));
+
+        // Text selection / find_text_position must still resolve on both text and card whitespace.
+        let text_mid_x = ((radio_rect.x + radio_rect.width + checkbox_rect.x) * 0.5) as f32;
+        let text_pos = doc.find_text_position(text_mid_x, ry);
+        assert_eq!(text_pos.map(|(id, _)| id), Some(card));
+        let ws_pos = doc.find_text_position(210.0, ry);
+        assert_eq!(ws_pos.map(|(id, _)| id), Some(card));
     }
 }
 
