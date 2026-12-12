@@ -4831,6 +4831,81 @@ mod hover_state_tests {
         assert_eq!(doc.get_hover_node_id(), Some(container));
         assert_eq!(doc.get_cursor(), Some(CursorIcon::Default));
     }
+
+    /// Regression test: points inside an inline-root container's top/bottom
+    /// padding or below the last line must hit the container itself (`is_text:
+    /// false`), not an inline child `<span>` (Parley's `Cluster::from_point_exact`
+    /// clamps out-of-range `y` to the first/last line).
+    #[test]
+    fn inline_hit_test_respects_vertical_padding_and_font_box() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let style = |value: &str| Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![style("margin:0")]);
+        let container = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:300px;padding:16px 12px;height:80px;font-size:12px")],
+        );
+        let big = mutator.create_element(qual_name!("span", html), vec![style("font-size:32px")]);
+        let big_text = mutator.create_text_node("Big");
+        let small = mutator.create_element(qual_name!("span", html), vec![style("font-size:12px")]);
+        let small_text = mutator.create_text_node("small");
+        mutator.append_children(big, &[big_text]);
+        mutator.append_children(small, &[small_text]);
+        mutator.append_children(container, &[big, small]);
+        mutator.append_children(body, &[container]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        let small_rects = doc.node_client_rects(small);
+        let Some(small_rect) = small_rects.first().copied() else {
+            eprintln!("skipping: no usable font (span has no rects)");
+            return;
+        };
+        if small_rect.width <= 0.0 {
+            eprintln!("skipping: no usable font (span width is 0)");
+            return;
+        }
+
+        // Top padding (y = 8.0 < padding-top 16.0) above `big`: must hit container, not `big`.
+        let top_pad_hit = doc.hit(20.0, 8.0).expect("expected hit in top padding");
+        assert_eq!(top_pad_hit.node_id, container);
+        assert!(!top_pad_hit.is_text);
+
+        // Empty space below the text (y = 95.0 inside container's box): must hit container.
+        let bottom_hit = doc.hit(20.0, 95.0).expect("expected hit below text");
+        assert_eq!(bottom_hit.node_id, container);
+        assert!(!bottom_hit.is_text);
+
+        // Upper area of the 32px line box directly above the 12px `small` span:
+        // must hit container, not `small`.
+        let small_mid_x = (small_rect.x + small_rect.width * 0.5) as f32;
+        let above_small_hit = doc
+            .hit(small_mid_x, 18.0)
+            .expect("expected hit above small span");
+        assert_eq!(above_small_hit.node_id, container);
+        assert!(!above_small_hit.is_text);
+
+        // Near the bottom of the line box where `small`'s glyphs sit: must hit `small`.
+        let on_small_y = (small_rect.y + small_rect.height - 6.0) as f32;
+        let on_small_hit = doc
+            .hit(small_mid_x, on_small_y)
+            .expect("expected hit on small span");
+        assert_eq!(on_small_hit.node_id, small);
+        assert!(on_small_hit.is_text);
+    }
 }
 
 #[cfg(test)]

@@ -1634,29 +1634,8 @@ impl Node {
 
         // Inline children
         if self.flags.is_inline_root() {
-            let element_data = &self.element_data().unwrap();
-            if let Some(ild) = element_data.inline_layout_data.as_ref() {
-                let layout = &ild.layout;
-                let scale = layout.scale();
-                let y = y - ild.block_offset;
-
-                if let Some((cluster, _side)) =
-                    Cluster::from_point_exact(layout, x * scale, y * scale)
-                {
-                    let node_id = cluster.style().brush.id;
-                    let text_pointer_events_none = self
-                        .with(node_id)
-                        .primary_styles()
-                        .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
-                    if !text_pointer_events_none {
-                        return Some(HitResult {
-                            node_id,
-                            x,
-                            y,
-                            is_text: true,
-                        });
-                    }
-                }
+            if let Some(hit) = self.hit_test_inline_glyph_runs(x, y, pointer_events_none) {
+                return Some(hit);
             }
         }
 
@@ -1693,6 +1672,115 @@ impl Node {
         }
 
         None
+    }
+
+    /// Hit-test inline glyph runs inside an inline formatting context root.
+    ///
+    /// Unlike `parley::Cluster::from_point_exact`, which delegates vertical lookup to
+    /// `Layout::line_for_offset` and therefore clamps out-of-bounds `y` to the first or
+    /// last line, this enforces exact horizontal and vertical bounds per glyph run:
+    /// - Horizontal bounds: `[run.offset(), run.offset() + run.advance()]`
+    /// - Vertical bounds (CSS 2.1 §10.6.1): `[baseline - ascent, baseline + descent]`,
+    ///   expanded for non-root inline elements by their vertical padding and border.
+    ///
+    /// When multiple glyph runs overlap (e.g. tight `line-height` or inline padding),
+    /// the last run in paint order wins.
+    fn hit_test_inline_glyph_runs(
+        &self,
+        x: f32,
+        y: f32,
+        root_pointer_events_none: bool,
+    ) -> Option<HitResult> {
+        use parley::PositionedLayoutItem;
+        use style::computed_values::pointer_events::T as PointerEvents;
+        use style::computed_values::visibility::T as Visibility;
+
+        let ild = self.element_data()?.inline_layout_data.as_ref()?;
+        let layout = &ild.layout;
+        let scale = layout.scale();
+        let inline_y = y - ild.block_offset;
+        let x_scaled = x * scale;
+        let y_scaled = inline_y * scale;
+        let cb_width = CSSPixelLength::new(self.final_layout().content_box_width());
+
+        let mut matched: Option<NodeId> = None;
+
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+                let x0 = glyph_run.offset();
+                let x1 = x0 + glyph_run.advance();
+                if x_scaled < x0 || x_scaled > x1 {
+                    continue;
+                }
+
+                let metrics = glyph_run.run().font_metrics();
+                let baseline = glyph_run.baseline();
+                let font_top = baseline - metrics.ascent;
+                let font_bottom = baseline + metrics.descent;
+
+                let run_node_id = glyph_run.style().brush.id;
+                if run_node_id == self.id {
+                    if !root_pointer_events_none
+                        && y_scaled >= font_top
+                        && y_scaled <= font_bottom
+                    {
+                        matched = Some(self.id);
+                    }
+                    continue;
+                }
+
+                let mut current = Some(run_node_id);
+                while let Some(node_id) = current {
+                    if node_id == self.id {
+                        break;
+                    }
+
+                    let node = self.with(node_id);
+                    if let Some(styles) = node.primary_styles() {
+                        if matches!(
+                            styles.clone_visibility(),
+                            Visibility::Hidden | Visibility::Collapse
+                        ) {
+                            break;
+                        }
+                        if styles.clone_pointer_events() != PointerEvents::None {
+                            let border = styles.get_border();
+                            let padding = styles.get_padding();
+                            let border_top = if border.border_top_style.none_or_hidden() {
+                                0.0
+                            } else {
+                                border.border_top_width.0.to_f32_px()
+                            };
+                            let border_bottom = if border.border_bottom_style.none_or_hidden() {
+                                0.0
+                            } else {
+                                border.border_bottom_width.0.to_f32_px()
+                            };
+                            let pad_top = padding.padding_top.0.resolve(cb_width).px();
+                            let pad_bottom = padding.padding_bottom.0.resolve(cb_width).px();
+                            let y0 = font_top - (pad_top + border_top) * scale;
+                            let y1 = font_bottom + (pad_bottom + border_bottom) * scale;
+                            if y_scaled >= y0 && y_scaled <= y1 {
+                                matched = Some(node_id);
+                                break;
+                            }
+                        }
+                    }
+
+                    current = node.parent;
+                }
+            }
+        }
+
+        matched.map(|node_id| HitResult {
+            node_id,
+            x,
+            y: inline_y,
+            is_text: true,
+        })
     }
 
     /// Find the inline root ancestor of this node (or self if this is an inline root).
