@@ -112,6 +112,9 @@ impl ElementCx<'_, '_> {
 
     pub(super) fn draw_input(&self, scene: &mut impl PaintScene) {
         if let Some(select) = self.element.select_data() {
+            if self.element.select_is_listbox() {
+                return;
+            }
             let frame = self.frame.content_box;
             let index = self.context.dom.select_index(self.node.id).unwrap_or(-1);
             let preview = if select.open {

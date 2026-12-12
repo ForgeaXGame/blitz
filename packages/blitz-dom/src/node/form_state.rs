@@ -361,29 +361,33 @@ impl Node {
         }
         let mut options = Vec::new();
         collect_options(self, &mut options);
-        let selected_id = options
-            .iter()
-            .rev()
-            .copied()
-            .find(|&oid| {
-                self.with(oid)
-                    .element_data()
-                    .is_some_and(|el| el.element_state.contains(ElementState::CHECKED))
-            })
-            .or_else(|| {
-                let allow_empty = self
-                    .element_data()
+        let select_el = self.element_data();
+        let is_multiple = select_el.is_some_and(|el| el.select_is_multiple());
+        let is_listbox = select_el.is_some_and(|el| el.select_is_listbox());
+        let is_checked = |&oid: &NodeId| {
+            self.with(oid)
+                .element_data()
+                .is_some_and(|el| el.element_state.contains(ElementState::CHECKED))
+        };
+        let selected_id = if is_multiple {
+            options.iter().copied().find(is_checked)
+        } else {
+            options.iter().rev().copied().find(is_checked)
+        }
+        .or_else(|| {
+            let allow_empty = is_listbox
+                || select_el
                     .and_then(|el| el.select_data())
                     .is_some_and(|s| s.allow_empty);
-                if allow_empty {
-                    None
-                } else {
-                    options
-                        .iter()
-                        .copied()
-                        .find(|&oid| !self.with(oid).is_actually_disabled())
-                }
-            });
+            if allow_empty {
+                None
+            } else {
+                options
+                    .iter()
+                    .copied()
+                    .find(|&oid| !self.with(oid).is_actually_disabled())
+            }
+        });
         let Some(oid) = selected_id else {
             return String::new();
         };

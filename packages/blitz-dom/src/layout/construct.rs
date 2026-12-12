@@ -181,6 +181,98 @@ impl LayoutChildren {
         self.anonymous_block_id = Some(node_id);
         self.anonymous_blocks.push(node_id);
     }
+
+    /// Create an anonymous block box for `<optgroup label="...">` header text.
+    /// Stores the label in the anonymous block's `label` attribute so no extra
+    /// `Text` slab node is allocated or leaked on reconstruction.
+    fn create_optgroup_label_block(
+        &mut self,
+        container_node_id: NodeId,
+        label: String,
+        doc: &mut BaseDocument,
+    ) {
+        use style::selector_parser::PseudoElement;
+        use style::values::computed::CSSPixelLength;
+
+        const NAME: QualName = QualName {
+            prefix: None,
+            ns: ns!(html),
+            local: local_name!("div"),
+        };
+        let node_id = doc.create_node(NodeData::AnonymousBlock(Box::new(ElementData::new(
+            NAME,
+            vec![crate::Attribute {
+                name: qual_name!("label"),
+                value: label,
+            }],
+        ))));
+
+        let parent_style = doc.nodes[container_node_id].primary_styles().unwrap();
+        let font_size = parent_style.clone_font_size().used_size().px();
+        let read_guard = doc.guard.read();
+        let guards = StylesheetGuards::same(&read_guard);
+        let mut style = doc.stylist.style_for_anonymous::<&Node>(
+            &guards,
+            &PseudoElement::ServoAnonymousBox,
+            &parent_style,
+        );
+        drop(parent_style);
+
+        {
+            use style::values::computed::LengthPercentage;
+            use style::values::generics::NonNegative;
+            let px_lp = |px: f32| NonNegative(LengthPercentage::new_length(CSSPixelLength::new(px)));
+            let mut_style = style::servo_arc::Arc::make_mut(&mut style);
+            let padding = mut_style.mutate_padding();
+            padding.padding_top = px_lp(0.0);
+            padding.padding_right = px_lp(2.0);
+            padding.padding_bottom = px_lp(1.0);
+            padding.padding_left = px_lp(2.0);
+            let pos = mut_style.mutate_position();
+            pos.min_height = style::values::computed::Size::LengthPercentage(px_lp(font_size * 1.2));
+        }
+
+        let mut stylo_element_data = StyloElementData {
+            damage: ALL_DAMAGE,
+            ..Default::default()
+        };
+        stylo_element_data.styles.primary = Some(style);
+        stylo_element_data.set_restyled();
+
+        *doc.nodes[node_id]
+            .stylo_element_data_mut()
+            .ensure_init_mut() = stylo_element_data;
+
+        if doc.nodes[container_node_id]
+            .flags
+            .contains(NodeFlags::IS_IN_DOCUMENT)
+        {
+            doc.nodes[node_id].flags.insert(NodeFlags::IS_IN_DOCUMENT);
+        }
+        doc.nodes[node_id].parent = Some(container_node_id);
+        doc.nodes[node_id]
+            .layout_parent
+            .set(Some(container_node_id));
+
+        self.children.push(node_id);
+        self.anonymous_blocks.push(node_id);
+    }
+}
+
+/// Returns a synthetic inline label string that supplies or overrides a node's
+/// inline text content:
+/// 1. WHATWG HTML §4.10.10: `<option label="...">` (non-empty) renders its
+///    `label` attribute instead of its descendant text.
+/// 2. `<optgroup label="...">`'s generated `AnonymousBlock` header box carries
+///    its `label` attribute directly.
+fn synthetic_inline_label(node: &Node) -> Option<&str> {
+    match &node.data {
+        NodeData::Element(el) if el.name.local == local_name!("option") => {
+            el.attr(local_name!("label")).filter(|s| !s.is_empty())
+        }
+        NodeData::AnonymousBlock(el) => el.attr(local_name!("label")).filter(|s| !s.is_empty()),
+        _ => None,
+    }
 }
 
 fn push_children_and_pseudos(layout_children: &mut ThinVec<NodeId>, node: &Node) {
@@ -434,7 +526,7 @@ fn collect_layout_children_with_wrap(
     if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
         // Handle text inputs
         let tag_name: &str = el.name.local.as_ref();
-        if tag_name == "select" {
+        if tag_name == "select" && !el.select_is_listbox() {
             doc.prepare_select(container_node_id);
             return;
         }
@@ -476,6 +568,44 @@ fn collect_layout_children_with_wrap(
         }
     }
 
+    let container_display = doc.nodes[container_node_id].display_style().unwrap_or(
+        match doc.nodes[container_node_id].data.kind() {
+            NodeKind::AnonymousBlock => Display::Block,
+            _ => Display::Inline,
+        },
+    );
+
+    if container_display.inside() == DisplayInside::None {
+        return;
+    }
+
+    if synthetic_inline_label(&doc.nodes[container_node_id]).is_some() {
+        let existing_layout = doc.nodes[container_node_id]
+            .element_data_mut()
+            .and_then(|el| el.inline_layout_data.take());
+        let layout = existing_layout.unwrap_or_else(|| Box::new(TextLayout::new()));
+        doc.deferred_construction_nodes.push(ConstructionTask {
+            node_id: container_node_id,
+            data: ConstructionTaskData::InlineLayout(layout),
+        });
+        doc.nodes[container_node_id]
+            .flags
+            .insert(NodeFlags::IS_INLINE_ROOT);
+        return;
+    }
+
+    if let Some(label) = doc.nodes[container_node_id]
+        .element_data()
+        .filter(|el| el.name.local == local_name!("optgroup"))
+        .and_then(|el| el.attr(local_name!("label")))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        out.create_optgroup_label_block(container_node_id, label, doc);
+        push_non_whitespace_children_and_pseudos(&mut out.children, &doc.nodes[container_node_id]);
+        return;
+    }
+
     // Skip further construction if the node has no children or psuedo-children
     {
         let node = &doc.nodes[container_node_id];
@@ -483,13 +613,6 @@ fn collect_layout_children_with_wrap(
             return;
         }
     }
-
-    let container_display = doc.nodes[container_node_id].display_style().unwrap_or(
-        match doc.nodes[container_node_id].data.kind() {
-            NodeKind::AnonymousBlock => Display::Block,
-            _ => Display::Inline,
-        },
-    );
 
     match container_display.inside() {
         DisplayInside::None => {}
@@ -1090,32 +1213,37 @@ pub(crate) fn build_inline_layout_into(
     let mut text_transformer = TextTransformer::default();
     text_transformer.word_break(&builder);
 
-    if let Some(before_id) = root_node.before() {
-        build_inline_layout_recursive(
-            &mut builder,
-            &mut text_transformer,
-            nodes,
-            before_id,
-            &text_transform,
-        );
-    }
-    for child_id in root_node.flat_children().iter().copied() {
-        build_inline_layout_recursive(
-            &mut builder,
-            &mut text_transformer,
-            nodes,
-            child_id,
-            &text_transform,
-        );
-    }
-    if let Some(after_id) = root_node.after() {
-        build_inline_layout_recursive(
-            &mut builder,
-            &mut text_transformer,
-            nodes,
-            after_id,
-            &text_transform,
-        );
+    if let Some(label) = synthetic_inline_label(root_node) {
+        let text = text_transformer.transform(label, &text_transform, &mut builder);
+        builder.push_text(text);
+    } else {
+        if let Some(before_id) = root_node.before() {
+            build_inline_layout_recursive(
+                &mut builder,
+                &mut text_transformer,
+                nodes,
+                before_id,
+                &text_transform,
+            );
+        }
+        for child_id in root_node.flat_children().iter().copied() {
+            build_inline_layout_recursive(
+                &mut builder,
+                &mut text_transformer,
+                nodes,
+                child_id,
+                &text_transform,
+            );
+        }
+        if let Some(after_id) = root_node.after() {
+            build_inline_layout_recursive(
+                &mut builder,
+                &mut text_transformer,
+                nodes,
+                after_id,
+                &text_transform,
+            );
+        }
     }
 
     text_layout.text = builder.build_into(&mut text_layout.layout);
