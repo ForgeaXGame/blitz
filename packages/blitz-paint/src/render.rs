@@ -913,6 +913,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     && e.canvas_data().is_none()
                     && e.text_input_data().is_none()
                     && e.checkbox_input_checked().is_none()
+                    && e.progress_state().is_none()
+                    && e.meter_state().is_none()
             })
             && !node
                 .children
@@ -1008,6 +1010,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             }
             if let Some(chk) = el.checkbox_input_checked() {
                 hw.mix(u64::from(chk));
+            }
+            if let Some(progress) = el.progress_state() {
+                match progress {
+                    blitz_dom::node::ProgressState::Indeterminate => hw.mix(0x5052_4F47_0000_0001),
+                    blitz_dom::node::ProgressState::Determinate(r) => {
+                        hw.mix(0x5052_4F47_0000_0002);
+                        hw.mix(r.to_bits());
+                    }
+                }
+            }
+            if let Some(meter) = el.meter_state() {
+                hw.mix(0x4D45_5445_5200_0000 | (meter.region as u64));
+                hw.mix(meter.ratio.to_bits());
             }
         }
         // Mix inline formatting context (`inline_layout_data`) owned directly by `node` (note:
@@ -2859,6 +2874,94 @@ mod backdrop_clip_tests {
         assert!(
             outer_w > inner_w + 10.0,
             "expected outer mark box ({outer_w}) to expand for padding+border beyond inner span ({inner_w})"
+        );
+    }
+
+    #[test]
+    fn progress_and_meter_paint_centered_half_height_tracks_and_fills() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        doc.add_user_agent_stylesheet("html, body, progress, meter { display: block; }");
+        let root_id = doc.root_node().id;
+        let attr = |name: &str, v: &str| Attribute {
+            name: blitz_dom::QualName::new(
+                None,
+                blitz_dom::ns!(),
+                blitz_dom::LocalName::from(name),
+            ),
+            value: v.to_string(),
+        };
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html", html), vec![]);
+        let body = m.create_element(qual_name!("body", html), vec![attr("style", "margin:0")]);
+        let prog = m.create_element(
+            qual_name!("progress", html),
+            vec![
+                attr("value", "50"),
+                attr("max", "100"),
+                attr("style", "width:200px;height:16px;"),
+            ],
+        );
+        let meter = m.create_element(
+            qual_name!("meter", html),
+            vec![
+                attr("min", "0"),
+                attr("max", "100"),
+                attr("low", "30"),
+                attr("high", "75"),
+                attr("optimum", "90"),
+                attr("value", "75"),
+                attr("style", "width:200px;height:20px;"),
+            ],
+        );
+        m.append_children(body, &[prog, meter]);
+        m.append_children(html, &[body]);
+        m.append_children(root_id, &[html]);
+        drop(m);
+        doc.resolve(0.0);
+
+        let mut scene = RecordingScene::default();
+        crate::paint_scene(&mut scene, &mut doc, 1.0, 400, 300, 0, 0);
+
+        let fills: Vec<Rect> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                RecordedOp::Fill { bounds } => Some(*bounds),
+                _ => None,
+            })
+            .collect();
+        // Progress (200x16 -> track 200x8 centered at y=4..12, 50% fill 100x8)
+        assert!(
+            fills.iter().any(|r| (r.width() - 200.0).abs() < 0.5
+                && (r.height() - 8.0).abs() < 0.5
+                && (r.y0 - 4.0).abs() < 0.5),
+            "expected centered half-height progress track, got {:?}",
+            fills
+        );
+        assert!(
+            fills
+                .iter()
+                .any(|r| (r.width() - 100.0).abs() < 0.5 && (r.height() - 8.0).abs() < 0.5),
+            "expected 50% progress fill bar, got {:?}",
+            fills
+        );
+        // Meter (200x20 at y=16..36 -> track 200x10 centered at y=21..31, 75% fill 150x10)
+        assert!(
+            fills.iter().any(|r| (r.width() - 200.0).abs() < 0.5
+                && (r.height() - 10.0).abs() < 0.5
+                && (r.y0 - 21.0).abs() < 0.5),
+            "expected centered half-height meter track, got {:?}",
+            fills
+        );
+        assert!(
+            fills
+                .iter()
+                .any(|r| (r.width() - 150.0).abs() < 0.5 && (r.height() - 10.0).abs() < 0.5),
+            "expected 75% meter fill bar, got {:?}",
+            fills
         );
     }
 }
