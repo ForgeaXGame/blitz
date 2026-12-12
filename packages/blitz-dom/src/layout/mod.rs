@@ -413,12 +413,20 @@ impl LayoutPassState<'_> {
                         let doc = &mut *self.doc;
                         let scale = doc.viewport.scale();
                         let node = &mut doc.nodes[dom_node_id(node_id)];
+                        let wrap_width = if node.primary_styles().is_some_and(|s| {
+                            crate::stylo_to_parley::text_wrap_mode(s.clone_text_wrap_mode())
+                                == parley::TextWrapMode::NoWrap
+                        }) {
+                            None
+                        } else {
+                            Some(content_width * scale)
+                        };
                         if let Some(input) = node
                             .data
                             .downcast_element_mut()
                             .and_then(|el| el.text_input_data_mut())
                         {
-                            input.editor.set_width(Some(content_width * scale));
+                            input.editor.set_width(wrap_width);
                             input.editor.refresh_layout(
                                 &mut doc.font_ctx.lock().unwrap(),
                                 &mut doc.layout_ctx,
@@ -1435,6 +1443,104 @@ mod tests {
         assert!(
             (h_fixed - 10.0).abs() < 0.1,
             "explicit height: 10px on empty <button> must be preserved (got {h_fixed})"
+        );
+    }
+
+    #[test]
+    fn textarea_wrap_off_and_white_space_pre_disable_soft_wrapping() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            font_ctx: Some(crate::build_single_font_ctx(include_bytes!(
+                "../../tests/fonts/dejavu-sans-ascii.ttf"
+            ))),
+            ..Default::default()
+        });
+        let document = doc.root_node().id;
+        let attr = |name: &str, value: &str| Attribute {
+            name: markup5ever::QualName::new(
+                None,
+                markup5ever::ns!(),
+                markup5ever::LocalName::from(name),
+            ),
+            value: value.to_string(),
+        };
+        let long_text = "wrap=\"off\" keeps a very long single line completely unbroken across narrow boxes";
+        let (ta_soft, ta_wrap_off, ta_pre) = {
+            let mut dom = doc.mutate();
+            let html = dom.create_element(qual_name!("html", html), vec![]);
+            let body = dom.create_element(qual_name!("body", html), vec![]);
+            let ta_soft = dom.create_element(
+                qual_name!("textarea", html),
+                vec![
+                    attr("rows", "3"),
+                    attr("style", "width: 120px; font: 12px 'DejaVu Sans';"),
+                ],
+            );
+            let t1 = dom.create_text_node(long_text);
+            dom.append_children(ta_soft, &[t1]);
+
+            let ta_wrap_off = dom.create_element(
+                qual_name!("textarea", html),
+                vec![
+                    attr("rows", "3"),
+                    attr("wrap", "off"),
+                    attr("style", "width: 120px; font: 12px 'DejaVu Sans';"),
+                ],
+            );
+            let t2 = dom.create_text_node(long_text);
+            dom.append_children(ta_wrap_off, &[t2]);
+
+            let ta_pre = dom.create_element(
+                qual_name!("textarea", html),
+                vec![
+                    attr("rows", "3"),
+                    attr("style", "width: 120px; font: 12px 'DejaVu Sans'; white-space: pre;"),
+                ],
+            );
+            let t3 = dom.create_text_node(long_text);
+            dom.append_children(ta_pre, &[t3]);
+
+            dom.append_children(body, &[ta_soft, ta_wrap_off, ta_pre]);
+            dom.append_children(html, &[body]);
+            dom.append_children(document, &[html]);
+            (ta_soft, ta_wrap_off, ta_pre)
+        };
+
+        doc.resolve(0.0);
+
+        let line_count = |doc: &BaseDocument, id: crate::NodeId| {
+            doc.nodes[id]
+                .element_data()
+                .unwrap()
+                .text_input_data()
+                .unwrap()
+                .editor
+                .try_layout()
+                .unwrap()
+                .len()
+        };
+
+        assert!(
+            line_count(&doc, ta_soft) > 1,
+            "default soft-wrapping textarea should wrap into multiple lines"
+        );
+        assert_eq!(
+            line_count(&doc, ta_wrap_off),
+            1,
+            "textarea[wrap=off] must not soft-wrap"
+        );
+        assert_eq!(
+            line_count(&doc, ta_pre),
+            1,
+            "textarea with white-space: pre must not soft-wrap"
+        );
+
+        // Clearing `wrap="off"` must dynamically re-enable soft wrapping.
+        doc.mutate().clear_attribute(ta_wrap_off, qual_name!("wrap"));
+        doc.resolve(0.0);
+        assert!(
+            line_count(&doc, ta_wrap_off) > 1,
+            "clearing wrap=off should restore soft wrapping"
         );
     }
 }
