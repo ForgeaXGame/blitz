@@ -455,8 +455,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if !is_root_element && !is_anon && has_comp_hooks {
             if let Some(styles) = node.primary_styles() {
                 if styles.get_inherited_box().visibility == StyloVisibility::Visible
-                    && !(node.local_name() == "input"
-                        && node.attr(local_name!("type")) == Some("hidden"))
+                    && !node
+                        .element_data()
+                        .is_some_and(|el| el.normalized_input_type() == Some("hidden"))
                 {
                     let effects = styles.get_effects();
                     let opacity = effects.opacity;
@@ -1172,7 +1173,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // Hide inputs with type=hidden
         // Implemented here rather than using the style engine for performance reasons
-        if node.local_name() == "input" && node.attr(local_name!("type")) == Some("hidden") {
+        if node
+            .element_data()
+            .is_some_and(|el| el.normalized_input_type() == Some("hidden"))
+        {
             return;
         }
 

@@ -455,13 +455,13 @@ impl LayoutPassState<'_> {
                     };
                     return output;
                 }
-                if *element_data.name.local == *"input" {
-                    match element_data.attr(local_name!("type")) {
+                if let Some(input_type) = element_data.normalized_input_type() {
+                    match input_type {
                         // if the input type is hidden, hide it
-                        Some("hidden") => {
+                        "hidden" => {
                             return taffy::LayoutOutput::HIDDEN;
                         }
-                        Some("range") => {
+                        "range" => {
                             let mut output = compute_leaf_layout(
                                 inputs,
                                 &node.layout_style(),
@@ -477,7 +477,7 @@ impl LayoutPassState<'_> {
                             };
                             return output;
                         }
-                        Some("checkbox" | "radio") if !appearance_none => {
+                        "checkbox" | "radio" if !appearance_none => {
                             let mut output = compute_leaf_layout(
                                 inputs,
                                 &node.layout_style(),
@@ -499,9 +499,7 @@ impl LayoutPassState<'_> {
                         _ if element_data.text_input_is_multiline() == Some(false) => {
                             let columns = element_data
                                 .attr(local_name!("size"))
-                                .filter(|_| {
-                                    element_data.attr(local_name!("type")) != Some("number")
-                                })
+                                .filter(|_| input_type != "number")
                                 .and_then(|value| {
                                     style::servo::attr::parse_unsigned_integer(value.chars()).ok()
                                 })

@@ -1837,16 +1837,16 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         };
 
-        let type_attr = data.attr(local_name!("type"));
+        let input_type = data.normalized_input_type();
         // Button-input values are attributes, not editable drafts. Keep their
         // existing generated label synchronized without accumulating children.
         if data.is_button_input() {
             let value = data
                 .attr(local_name!("value"))
                 .unwrap_or_else(|| {
-                    if type_attr.is_some_and(|kind| kind.eq_ignore_ascii_case("submit")) {
+                    if input_type == Some("submit") {
                         "Submit"
-                    } else if type_attr.is_some_and(|kind| kind.eq_ignore_ascii_case("reset")) {
+                    } else if input_type == Some("reset") {
                         "Reset"
                     } else {
                         ""
@@ -1864,7 +1864,7 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
         #[cfg(feature = "file-input")]
-        if let ("input", Some("file")) = (data.name.local.as_ref(), type_attr) {
+        if input_type == Some("file") {
             use crate::qual_name;
             let button_id = self.create_element(
                 qual_name!("button", html),
