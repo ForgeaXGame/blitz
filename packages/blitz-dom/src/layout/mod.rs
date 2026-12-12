@@ -1543,4 +1543,90 @@ mod tests {
             "clearing wrap=off should restore soft wrapping"
         );
     }
+
+    /// Regression test (CSS 2.1 §9.4.2): an overflowing atomic inline box at the
+    /// end of an inline formatting context (e.g. `<input type="range" style="width:100%">`
+    /// whose UA margin makes its margin box wider than the container's content width)
+    /// must not add a phantom empty trailing line box to the container's height.
+    #[test]
+    fn trailing_overflowing_inline_box_does_not_add_phantom_empty_line() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            font_ctx: Some(crate::build_single_font_ctx(include_bytes!(
+                "../../tests/fonts/dejavu-sans-ascii.ttf"
+            ))),
+            ..Default::default()
+        });
+        let document = doc.root_node().id;
+        let attr = |name: &str, value: &str| Attribute {
+            name: markup5ever::QualName::new(
+                None,
+                markup5ever::ns!(),
+                markup5ever::LocalName::from(name),
+            ),
+            value: value.to_string(),
+        };
+        let (card, single_overflow_box) = {
+            let mut dom = doc.mutate();
+            let html = dom.create_element(qual_name!("html", html), vec![]);
+            let body = dom.create_element(qual_name!("body", html), vec![attr("style", "margin:0")]);
+            let card = dom.create_element(
+                qual_name!("div", html),
+                vec![attr(
+                    "style",
+                    "width:104.5px;padding:8px 10px;border:1px solid #000;box-sizing:border-box;font:12px 'DejaVu Sans';",
+                )],
+            );
+            let cb = dom.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "checkbox")],
+            );
+            let sp = dom.create_text_node(" ");
+            let radio = dom.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "radio")],
+            );
+            let range = dom.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "range"), attr("style", "width:100%;")],
+            );
+            dom.append_children(card, &[cb, sp, radio, range]);
+
+            let single_overflow_box = dom.create_element(
+                qual_name!("div", html),
+                vec![attr("style", "width:80px;font:12px 'DejaVu Sans';")],
+            );
+            let wide_ib = dom.create_element(
+                qual_name!("span", html),
+                vec![attr(
+                    "style",
+                    "display:inline-block;width:100px;height:20px;vertical-align:top;",
+                )],
+            );
+            dom.append_children(single_overflow_box, &[wide_ib]);
+
+            dom.append_children(body, &[card, single_overflow_box]);
+            dom.append_children(html, &[body]);
+            dom.append_children(document, &[html]);
+            (card, single_overflow_box)
+        };
+
+        doc.resolve(0.0);
+
+        let card_rect = doc.get_client_bounding_rect(card).unwrap();
+        // 18px vertical padding+border + Line 0 (~19px) + Line 1 (~21px range) ~= 58px.
+        // Without the fix, a phantom 3rd empty line adds ~14-18px (~72-77px).
+        assert!(
+            card_rect.height < 65.0 && card_rect.height > 50.0,
+            "card height {} should be ~58px without a phantom trailing empty line",
+            card_rect.height
+        );
+
+        let single_rect = doc.get_client_bounding_rect(single_overflow_box).unwrap();
+        assert!(
+            (single_rect.height - 20.0).abs() < 2.0,
+            "single overflowing inline-block container height {} should be ~20px (1 line)",
+            single_rect.height
+        );
+    }
 }
