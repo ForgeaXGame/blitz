@@ -2537,6 +2537,10 @@ mod backdrop_clip_tests {
         Fill {
             bounds: Rect,
         },
+        DrawBoxShadow {
+            translation: Vec2,
+            std_dev: f64,
+        },
     }
 
     #[derive(Default)]
@@ -2612,18 +2616,30 @@ mod backdrop_clip_tests {
         }
         fn draw_box_shadow(
             &mut self,
-            _transform: Affine,
+            transform: Affine,
             _rect: Rect,
             _brush: peniko::Color,
             _radius: f64,
-            _std_dev: f64,
+            std_dev: f64,
         ) {
+            self.ops.push(RecordedOp::DrawBoxShadow {
+                translation: transform.translation(),
+                std_dev,
+            });
         }
     }
 
     fn paint_styled_box(box_style: &str, child_style: Option<&str>) -> RecordingScene {
+        paint_styled_box_at_scale(box_style, child_style, 1.0)
+    }
+
+    fn paint_styled_box_at_scale(
+        box_style: &str,
+        child_style: Option<&str>,
+        scale: f64,
+    ) -> RecordingScene {
         let mut doc = BaseDocument::new(DocumentConfig {
-            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Dark)),
+            viewport: Some(Viewport::new(400, 300, scale as f32, ColorScheme::Dark)),
             ..Default::default()
         });
         doc.add_user_agent_stylesheet("html, body, div { display: block; }");
@@ -2647,7 +2663,7 @@ mod backdrop_clip_tests {
         doc.resolve(0.0);
 
         let mut scene = RecordingScene::default();
-        crate::paint_scene(&mut scene, &mut doc, 1.0, 400, 300, 0, 0);
+        crate::paint_scene(&mut scene, &mut doc, scale, 400, 300, 0, 0);
         scene
     }
 
@@ -2757,5 +2773,51 @@ mod backdrop_clip_tests {
             "foreground blur clip must expand beyond border-box, got {:?}",
             filter_clip
         );
+    }
+
+    #[test]
+    fn outset_box_shadow_scales_blur_and_converts_to_std_dev_at_hidpi() {
+        let scene = paint_styled_box_at_scale(
+            "width:80px;height:80px;background:#fff;box-shadow:4px 6px 10px 2px rgba(0,0,0,0.5);",
+            None,
+            2.0,
+        );
+        let (translation, std_dev) = scene
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                RecordedOp::DrawBoxShadow {
+                    translation,
+                    std_dev,
+                } => Some((*translation, *std_dev)),
+                _ => None,
+            })
+            .expect("expected outset DrawBoxShadow");
+        assert!((translation.x - 8.0).abs() < 1e-3);
+        assert!((translation.y - 12.0).abs() < 1e-3);
+        assert!((std_dev - 10.0).abs() < 1e-3, "expected blur(10) * scale(2) * 0.5 = 10.0, got {std_dev}");
+    }
+
+    #[test]
+    fn inset_box_shadow_scales_offsets_and_converts_blur_to_std_dev_at_hidpi() {
+        let scene = paint_styled_box_at_scale(
+            "width:80px;height:80px;background:#fff;box-shadow:inset 3px 5px 10px 0px rgba(0,0,0,0.5);",
+            None,
+            2.0,
+        );
+        let (translation, std_dev) = scene
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                RecordedOp::DrawBoxShadow {
+                    translation,
+                    std_dev,
+                } => Some((*translation, *std_dev)),
+                _ => None,
+            })
+            .expect("expected inset DrawBoxShadow");
+        assert!((translation.x - 6.0).abs() < 1e-3);
+        assert!((translation.y - 10.0).abs() < 1e-3);
+        assert!((std_dev - 10.0).abs() < 1e-3, "expected blur(10) * scale(2) * 0.5 = 10.0, got {std_dev}");
     }
 }
