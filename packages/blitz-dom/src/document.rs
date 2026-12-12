@@ -4906,6 +4906,92 @@ mod hover_state_tests {
         assert_eq!(on_small_hit.node_id, small);
         assert!(on_small_hit.is_text);
     }
+
+    /// CSS Backgrounds & Borders Level 3 §5.3: points outside a box's rounded
+    /// border edge must not hit that element and must fall through to its parent.
+    #[test]
+    fn border_radius_excludes_clipped_corner_from_hit_test() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let style = |value: &str| Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![style("margin:0")]);
+        let parent = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:200px;height:200px")],
+        );
+        let circle = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:100px;height:100px;border-radius:50%")],
+        );
+        mutator.append_children(parent, &[circle]);
+        mutator.append_children(body, &[parent]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        // Top-left corner (5, 5) lies outside the r=50 circle: falls through to parent.
+        let corner = doc.hit(5.0, 5.0).expect("expected hit at corner");
+        assert_eq!(corner.node_id, parent);
+
+        // Center (50, 50) and interior (20, 20) lie inside the circle.
+        assert_eq!(doc.hit(50.0, 50.0).unwrap().node_id, circle);
+        assert_eq!(doc.hit(20.0, 20.0).unwrap().node_id, circle);
+    }
+
+    /// CSS Backgrounds & Borders Level 3 §5.3: `overflow: hidden` with
+    /// `border-radius` clips descendant hit testing to the rounded padding box.
+    #[test]
+    fn overflow_hidden_with_border_radius_clips_descendant_hit_test() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let style = |value: &str| Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![style("margin:0")]);
+        let parent = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:200px;height:200px")],
+        );
+        let clip_box = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:100px;height:100px;border-radius:50%;overflow:hidden")],
+        );
+        let child = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:100px;height:100px")],
+        );
+        mutator.append_children(clip_box, &[child]);
+        mutator.append_children(parent, &[clip_box]);
+        mutator.append_children(body, &[parent]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        // Clipped corner (5, 5) must not hit `child` or `clip_box`; falls through to `parent`.
+        assert_eq!(doc.hit(5.0, 5.0).unwrap().node_id, parent);
+        // Interior (50, 50) hits `child`.
+        assert_eq!(doc.hit(50.0, 50.0).unwrap().node_id, child);
+    }
 }
 
 #[cfg(test)]
