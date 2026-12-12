@@ -530,6 +530,9 @@ fn collect_layout_children_with_wrap(
             doc.prepare_select(container_node_id);
             return;
         }
+        if matches!(tag_name, "progress" | "meter") {
+            return;
+        }
         if el.text_input_is_multiline().is_some() {
             create_text_editor(doc, container_node_id);
             return;

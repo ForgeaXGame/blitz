@@ -27,6 +27,7 @@ pub use element::{
     ListItemLayout, ListItemLayoutPosition, Marker, RasterImageData, SpecialElementData,
     SpecialElementType, Status, StyleMutationResult,
 };
+pub use form_state::{MeterRegion, MeterState, ProgressState};
 pub use node::*;
 pub use range::{RANGE_THUMB_SIZE, NumericConstraints, RangeInput};
 pub use scrollbar::{ScrollbarColor, ScrollbarRef, ScrollbarWidth};

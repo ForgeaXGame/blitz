@@ -110,6 +110,117 @@ impl ElementCx<'_, '_> {
         true
     }
 
+    fn draw_bar_control(
+        &self,
+        scene: &mut impl PaintScene,
+        fill_start: f64,
+        fill_end: f64,
+        fill_color: Color,
+        dark_track: bool,
+        border_color: Color,
+        border_over_fill: bool,
+    ) {
+        let content = self.frame.content_box;
+        if content.width() <= 0.0 || content.height() <= 0.0 {
+            return;
+        }
+        // Both Blink's `NativeThemeBase::PaintProgressBar` and `::-webkit-meter-bar`
+        // center a pill track at 50% of the element's content height.
+        let track_height = content.height() * 0.5;
+        let center_y = content.center().y;
+        let track = Rect::new(
+            content.x0,
+            center_y - track_height / 2.0,
+            content.x1,
+            center_y + track_height / 2.0,
+        );
+        let has_author_chrome = self
+            .style
+            .flags
+            .intersects(ComputedValueFlags::HAS_AUTHOR_SPECIFIED_BORDER_BACKGROUND);
+        let rounding = (track.height() / 2.0).min(track.width() / 2.0);
+        let track_rr = track.to_rounded_rect(rounding);
+        let border_rr = track.inset(-self.scale / 2.0).to_rounded_rect(rounding);
+
+        if !has_author_chrome {
+            let track_bg = if dark_track {
+                Color::from_rgb8(59, 59, 59)
+            } else {
+                Color::from_rgb8(239, 239, 239)
+            };
+            scene.fill(Fill::NonZero, self.transform, track_bg, None, &track_rr);
+            if !border_over_fill {
+                scene.stroke(
+                    &Stroke::new(self.scale),
+                    self.transform,
+                    border_color,
+                    None,
+                    &border_rr,
+                );
+            }
+        }
+
+        let start = fill_start.clamp(0.0, 1.0);
+        let end = fill_end.clamp(start, 1.0);
+        if end > start {
+            let bar = Rect::new(
+                track.x0 + track.width() * start,
+                track.y0,
+                track.x0 + track.width() * end,
+                track.y1,
+            );
+            scene.push_clip_layer(Fill::NonZero, self.transform, &track_rr);
+            scene.fill(Fill::NonZero, self.transform, fill_color, None, &bar);
+            scene.pop_layer();
+        }
+
+        if !has_author_chrome && border_over_fill {
+            scene.stroke(
+                &Stroke::new(self.scale),
+                self.transform,
+                border_color,
+                None,
+                &border_rr,
+            );
+        }
+    }
+
+    fn draw_progress(
+        &self,
+        scene: &mut impl PaintScene,
+        state: blitz_dom::node::ProgressState,
+    ) {
+        let accent = self.control_accent();
+        let dark_track = self.control_has_dark_scheme() || self.control_uses_dark_contrast();
+        let border = if dark_track {
+            Color::new([198.0 / 255.0, 198.0 / 255.0, 198.0 / 255.0, 0.5])
+        } else {
+            Color::new([118.0 / 255.0, 118.0 / 255.0, 118.0 / 255.0, 0.5])
+        };
+        let fill_end = match state {
+            blitz_dom::node::ProgressState::Determinate(ratio) => ratio,
+            // Static indeterminate indicator segment matching Blink's native footprint.
+            blitz_dom::node::ProgressState::Indeterminate => 0.25,
+        };
+        self.draw_bar_control(scene, 0.0, fill_end, accent, dark_track, border, false);
+    }
+
+    fn draw_meter(&self, scene: &mut impl PaintScene, state: blitz_dom::node::MeterState) {
+        // Blink FormsRefresh (`html.css` / `LayoutThemeDefault`) 3-zone gauge palette.
+        let fill_color = match state.region {
+            blitz_dom::node::MeterRegion::Optimum => Color::from_rgb8(16, 124, 16),
+            blitz_dom::node::MeterRegion::Suboptimal => Color::from_rgb8(255, 185, 0),
+            blitz_dom::node::MeterRegion::EvenLessGood => Color::from_rgb8(216, 59, 1),
+        };
+        let dark_track = self.control_has_dark_scheme();
+        let border = if dark_track {
+            Color::from_rgb8(133, 133, 133)
+        } else {
+            Color::from_rgb8(202, 202, 202)
+        };
+        self.draw_bar_control(scene, 0.0, state.ratio, fill_color, dark_track, border, true);
+    }
+
     pub(super) fn draw_input(&self, scene: &mut impl PaintScene) {
         if let Some(select) = self.element.select_data() {
             if self.element.select_is_listbox() {
@@ -155,6 +266,14 @@ impl ElementCx<'_, '_> {
                     &arrow,
                 );
             }
+            return;
+        }
+        if let Some(state) = self.element.progress_state() {
+            self.draw_progress(scene, state);
+            return;
+        }
+        if let Some(state) = self.element.meter_state() {
+            self.draw_meter(scene, state);
             return;
         }
         if self.node.local_name() != "input" {

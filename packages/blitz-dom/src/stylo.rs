@@ -1602,9 +1602,15 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::Required => self.is_required(),
             NonTSPseudoClass::UserInvalid => false,
             NonTSPseudoClass::UserValid => false,
-            NonTSPseudoClass::MozMeterOptimum => false,
-            NonTSPseudoClass::MozMeterSubOptimum => false,
-            NonTSPseudoClass::MozMeterSubSubOptimum => false,
+            NonTSPseudoClass::MozMeterOptimum => {
+                self.meter_region() == Some(crate::node::MeterRegion::Optimum)
+            }
+            NonTSPseudoClass::MozMeterSubOptimum => {
+                self.meter_region() == Some(crate::node::MeterRegion::Suboptimal)
+            }
+            NonTSPseudoClass::MozMeterSubSubOptimum => {
+                self.meter_region() == Some(crate::node::MeterRegion::EvenLessGood)
+            }
         }
     }
 

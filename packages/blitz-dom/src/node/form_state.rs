@@ -18,7 +18,111 @@ use style_dom::ElementState;
 use super::{ElementData, Node};
 use crate::document::valid_number_value;
 
+/// Parsed state of an HTML `<progress>` element per WHATWG HTML §4.10.14.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProgressState {
+    /// No `value` attribute is present (indeterminate progress bar).
+    Indeterminate,
+    /// Determinate progress ratio clamped to `[0.0, 1.0]`.
+    Determinate(f64),
+}
+
+/// Optimum-value region of an HTML `<meter>` element per WHATWG HTML §4.10.15.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MeterRegion {
+    /// Value lies in the optimal region (`:-moz-meter-optimum`).
+    Optimum,
+    /// Value lies in a suboptimal region (`:-moz-meter-sub-optimum`).
+    Suboptimal,
+    /// Value lies in the even-less-good region (`:-moz-meter-sub-sub-optimum`).
+    EvenLessGood,
+}
+
+/// Parsed state of an HTML `<meter>` element per WHATWG HTML §4.10.15.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeterState {
+    /// Normalized fill position `(value - min) / (max - min)` in `[0.0, 1.0]`.
+    pub ratio: f64,
+    /// Semantic threshold region determined by `low`, `high`, and `optimum`.
+    pub region: MeterRegion,
+}
+
+fn parse_html_float(raw: Option<&str>) -> Option<f64> {
+    raw.and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
 impl ElementData {
+    /// Evaluates `<progress>` state per WHATWG HTML §4.10.14.
+    pub fn progress_state(&self) -> Option<ProgressState> {
+        if self.name.local != local_name!("progress") {
+            return None;
+        }
+        let Some(raw_value) = self.attr(local_name!("value")) else {
+            return Some(ProgressState::Indeterminate);
+        };
+        let max = parse_html_float(self.attr(local_name!("max")))
+            .filter(|&v| v > 0.0)
+            .unwrap_or(1.0);
+        let value = parse_html_float(Some(raw_value))
+            .map(|v| v.clamp(0.0, max))
+            .unwrap_or(0.0);
+        Some(ProgressState::Determinate((value / max).clamp(0.0, 1.0)))
+    }
+
+    /// Evaluates `<meter>` normalized fill ratio and semantic region per
+    /// WHATWG HTML §4.10.15 (matching Blink `HTMLMeterElement::GetGaugeRegion`
+    /// and Gecko `HTMLMeterElement::UpdateState`).
+    pub fn meter_state(&self) -> Option<MeterState> {
+        if self.name.local != local_name!("meter") {
+            return None;
+        }
+        let min = parse_html_float(self.attr(local_name!("min"))).unwrap_or(0.0);
+        let max = parse_html_float(self.attr(local_name!("max")))
+            .unwrap_or(1.0)
+            .max(min);
+        let value = parse_html_float(self.attr(local_name!("value")))
+            .unwrap_or(0.0)
+            .clamp(min, max);
+        let low = parse_html_float(self.attr(local_name!("low")))
+            .unwrap_or(min)
+            .clamp(min, max);
+        let high = parse_html_float(self.attr(local_name!("high")))
+            .unwrap_or(max)
+            .clamp(low, max);
+        let optimum = parse_html_float(self.attr(local_name!("optimum")))
+            .unwrap_or((min + max) / 2.0)
+            .clamp(min, max);
+
+        let ratio = if max > min {
+            ((value - min) / (max - min)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let region = if optimum < low {
+            if value <= low {
+                MeterRegion::Optimum
+            } else if value <= high {
+                MeterRegion::Suboptimal
+            } else {
+                MeterRegion::EvenLessGood
+            }
+        } else if optimum > high {
+            if value >= high {
+                MeterRegion::Optimum
+            } else if value >= low {
+                MeterRegion::Suboptimal
+            } else {
+                MeterRegion::EvenLessGood
+            }
+        } else if value >= low && value <= high {
+            MeterRegion::Optimum
+        } else {
+            MeterRegion::Suboptimal
+        };
+
+        Some(MeterState { ratio, region })
+    }
     /// Whether this element is a text-entry `<input>` or `<textarea>` that accepts
     /// `readonly` / `placeholder` and is mutable (`:read-write`) when neither
     /// `readonly` nor disabled.
@@ -232,13 +336,17 @@ impl Node {
 
     /// `:indeterminate` per WHATWG HTML §4.16.3.
     pub fn is_indeterminate(&self) -> bool {
-        let Some(el) = self.element_data() else {
-            return false;
-        };
-        if el.name.local == local_name!("progress") {
-            return !el.has_attr(local_name!("value"));
-        }
-        false
+        self.element_data()
+            .and_then(ElementData::progress_state)
+            == Some(ProgressState::Indeterminate)
+    }
+
+    /// Semantic region of a `<meter>` element (`:-moz-meter-optimum`,
+    /// `:-moz-meter-sub-optimum`, `:-moz-meter-sub-sub-optimum`).
+    pub fn meter_region(&self) -> Option<MeterRegion> {
+        self.element_data()
+            .and_then(ElementData::meter_state)
+            .map(|state| state.region)
     }
 
     /// `:open` per WHATWG HTML §4.16.3 (`<details open>`, `<dialog open>`).
@@ -558,7 +666,10 @@ impl Node {
                 | ElementState::OUTOFRANGE
                 | ElementState::OPEN
                 | ElementState::FOCUS_WITHIN
-                | ElementState::DEFINED,
+                | ElementState::DEFINED
+                | ElementState::OPTIMUM
+                | ElementState::SUB_OPTIMUM
+                | ElementState::SUB_SUB_OPTIMUM,
         );
 
         if el.is_defined_element() {
@@ -588,6 +699,13 @@ impl Node {
         }
         if self.is_indeterminate() {
             state.insert(ElementState::INDETERMINATE);
+        }
+        if let Some(region) = self.meter_region() {
+            state.insert(match region {
+                MeterRegion::Optimum => ElementState::OPTIMUM,
+                MeterRegion::Suboptimal => ElementState::SUB_OPTIMUM,
+                MeterRegion::EvenLessGood => ElementState::SUB_SUB_OPTIMUM,
+            });
         }
         if self.is_open_state() {
             state.insert(ElementState::OPEN);
@@ -976,5 +1094,125 @@ mod tests {
         assert_eq!(doc.nodes[upper_button].element_data().unwrap().normalized_input_type(), Some("button"));
         assert_eq!(doc.nodes[upper_number].element_data().unwrap().normalized_input_type(), Some("number"));
         assert!(doc.nodes[upper_number].is_out_of_range());
+    }
+
+    #[test]
+    fn progress_and_meter_state_and_regions_match_html_spec() {
+        use super::{MeterRegion, ProgressState};
+
+        let mut doc = make_doc(
+            "meter:-moz-meter-optimum { color: rgb(0, 160, 0); } \
+             meter:-moz-meter-sub-optimum { color: rgb(220, 160, 0); } \
+             meter:-moz-meter-sub-sub-optimum { color: rgb(220, 0, 0); }",
+        );
+        let root_id = doc.root_node().id;
+        let (p_indet, p_det, p_clamped, m_opt, m_sub, m_bad, m_rev_opt, m_rev_bad) = {
+            let mut m = doc.mutate();
+            let html = m.create_element(qual_name!("html", html), vec![]);
+            let body = m.create_element(qual_name!("body", html), vec![]);
+            let p_indet = m.create_element(qual_name!("progress", html), vec![]);
+            let p_det = m.create_element(
+                qual_name!("progress", html),
+                vec![attr("value", "30"), attr("max", "100")],
+            );
+            let p_clamped = m.create_element(
+                qual_name!("progress", html),
+                vec![attr("value", "250"), attr("max", "100")],
+            );
+            // High is optimal: [0..100], low=30, high=75, optimum=90
+            let m_opt = m.create_element(
+                qual_name!("meter", html),
+                vec![
+                    attr("min", "0"),
+                    attr("max", "100"),
+                    attr("low", "30"),
+                    attr("high", "75"),
+                    attr("optimum", "90"),
+                    attr("value", "85"),
+                ],
+            );
+            let m_sub = m.create_element(
+                qual_name!("meter", html),
+                vec![
+                    attr("min", "0"),
+                    attr("max", "100"),
+                    attr("low", "30"),
+                    attr("high", "75"),
+                    attr("optimum", "90"),
+                    attr("value", "50"),
+                ],
+            );
+            let m_bad = m.create_element(
+                qual_name!("meter", html),
+                vec![
+                    attr("min", "0"),
+                    attr("max", "100"),
+                    attr("low", "30"),
+                    attr("high", "75"),
+                    attr("optimum", "90"),
+                    attr("value", "15"),
+                ],
+            );
+            // Low is optimal (e.g. heat/latency): optimum=10 < low=40, high=80
+            let m_rev_opt = m.create_element(
+                qual_name!("meter", html),
+                vec![
+                    attr("min", "0"),
+                    attr("max", "100"),
+                    attr("low", "40"),
+                    attr("high", "80"),
+                    attr("optimum", "10"),
+                    attr("value", "25"),
+                ],
+            );
+            let m_rev_bad = m.create_element(
+                qual_name!("meter", html),
+                vec![
+                    attr("min", "0"),
+                    attr("max", "100"),
+                    attr("low", "40"),
+                    attr("high", "80"),
+                    attr("optimum", "10"),
+                    attr("value", "95"),
+                ],
+            );
+            m.append_children(
+                body,
+                &[
+                    p_indet, p_det, p_clamped, m_opt, m_sub, m_bad, m_rev_opt, m_rev_bad,
+                ],
+            );
+            m.append_children(html, &[body]);
+            m.append_children(root_id, &[html]);
+            (p_indet, p_det, p_clamped, m_opt, m_sub, m_bad, m_rev_opt, m_rev_bad)
+        };
+        doc.resolve(0.0);
+
+        assert_eq!(
+            doc.nodes[p_indet].element_data().unwrap().progress_state(),
+            Some(ProgressState::Indeterminate)
+        );
+        assert_eq!(
+            doc.nodes[p_det].element_data().unwrap().progress_state(),
+            Some(ProgressState::Determinate(0.3))
+        );
+        assert_eq!(
+            doc.nodes[p_clamped].element_data().unwrap().progress_state(),
+            Some(ProgressState::Determinate(1.0))
+        );
+
+        let s_opt = doc.nodes[m_opt].element_data().unwrap().meter_state().unwrap();
+        assert!((s_opt.ratio - 0.85).abs() < 1e-6);
+        assert_eq!(s_opt.region, MeterRegion::Optimum);
+        assert_eq!(text_color_rgb(&doc, m_opt), (0, 160, 0));
+
+        assert_eq!(doc.nodes[m_sub].meter_region(), Some(MeterRegion::Suboptimal));
+        assert_eq!(text_color_rgb(&doc, m_sub), (220, 160, 0));
+
+        assert_eq!(doc.nodes[m_bad].meter_region(), Some(MeterRegion::EvenLessGood));
+        assert_eq!(text_color_rgb(&doc, m_bad), (220, 0, 0));
+
+        assert_eq!(doc.nodes[m_rev_opt].meter_region(), Some(MeterRegion::Optimum));
+        assert_eq!(doc.nodes[m_rev_bad].meter_region(), Some(MeterRegion::EvenLessGood));
     }
 }
