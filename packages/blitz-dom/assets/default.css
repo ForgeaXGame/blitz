@@ -115,14 +115,13 @@ select,
 button {
     font-family: system-ui, sans-serif;
     font-size: 13.333333px;
-}
-
-textarea {
-    font-size: 13.333333px;
+    line-height: normal;
 }
 
 textarea {
     font-family: monospace;
+    font-size: 13.333333px;
+    line-height: normal;
 }
 
 :focus-visible {
