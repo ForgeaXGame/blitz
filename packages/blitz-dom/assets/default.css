@@ -203,6 +203,22 @@ input[type="file"] {
     background-color: transparent;
 }
 
+meter {
+    display: inline-block;
+    box-sizing: border-box;
+    inline-size: 5em;
+    block-size: 1em;
+    vertical-align: -0.2em;
+}
+
+progress {
+    display: inline-block;
+    box-sizing: border-box;
+    inline-size: 10em;
+    block-size: 1em;
+    vertical-align: -0.2em;
+}
+
 /* https://html.spec.whatwg.org/#the-fieldset-and-legend-elements */
 fieldset {
     display: block;
