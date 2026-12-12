@@ -246,8 +246,35 @@ legend {
     padding-inline-end: 2px;
 }
 
+optgroup {
+    display: none;
+    font-weight: bold;
+    white-space: nowrap;
+}
+
+optgroup:disabled {
+    color: #808080;
+}
+
 option {
     display: none;
+    font-weight: normal;
+    white-space: nowrap;
+    padding: 0 2px 1px;
+    min-height: 1.2em;
+}
+
+optgroup > option {
+    padding-inline-start: 20px;
+}
+
+option:checked {
+    background-color: light-dark(#cecece, #545454);
+    color: light-dark(#101010, #ffffff);
+}
+
+option:disabled {
+    color: #808080;
 }
 
 picture {

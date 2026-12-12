@@ -2299,6 +2299,48 @@ impl<'a> TElement for BlitzNode<'a> {
         if let Some(lang) = lang {
             push_style(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
         }
+
+        // WHATWG HTML §15.5.10: `<select>` with `multiple` or display size > 1
+        // renders as an inline list box whose `<optgroup>` and `<option>`
+        // children are block-level items rather than hidden popup entries.
+        // Emitting these at `PresHints` origin overrides the UA `display: none`
+        // rule for collapsed selects while allowing Author CSS to override them.
+        if *tag == local_name!("select") && elem.select_is_listbox() {
+            use style::computed_values::overflow_x::T as Overflow;
+            push_style(PropertyDeclaration::OverflowX(Overflow::Hidden));
+            push_style(PropertyDeclaration::OverflowY(Overflow::Scroll));
+        } else if *tag == local_name!("optgroup") {
+            let in_listbox = self.parent.is_some_and(|pid| {
+                self.with(pid)
+                    .element_data()
+                    .is_some_and(|e| e.select_is_listbox())
+            });
+            if in_listbox {
+                use style::values::specified::Display;
+                push_style(PropertyDeclaration::Display(Display::Block));
+            }
+        } else if *tag == local_name!("option") {
+            let in_listbox = self.parent.is_some_and(|pid| {
+                let parent = self.with(pid);
+                if let Some(pel) = parent.element_data() {
+                    if pel.select_is_listbox() {
+                        return true;
+                    }
+                    if pel.name.local == local_name!("optgroup") {
+                        return parent.parent.is_some_and(|gpid| {
+                            self.with(gpid)
+                                .element_data()
+                                .is_some_and(|e| e.select_is_listbox())
+                        });
+                    }
+                }
+                false
+            });
+            if in_listbox {
+                use style::values::specified::Display;
+                push_style(PropertyDeclaration::Display(Display::Block));
+            }
+        }
     }
 
     fn local_name(&self) -> &LocalName {

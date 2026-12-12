@@ -436,24 +436,26 @@ impl LayoutPassState<'_> {
                     return output;
                 }
 
-                if let Some(select) = element_data.select_data() {
-                    let size = taffy::Size {
-                        width: select.intrinsic_width as f32,
-                        height: (select.line_height + 2.0) as f32,
-                    };
-                    let mut output = compute_leaf_layout(
-                        inputs,
-                        &node.layout_style(),
-                        resolve_calc_value,
-                        |_known_size, _available_space| size,
-                    );
-                    let (line_height, baseline) = measure_line();
-                    let baseline = (output.size.height - line_height) / 2.0 + baseline;
-                    output.baselines = taffy::Baselines {
-                        first: Some(baseline),
-                        last: Some(baseline),
-                    };
-                    return output;
+                if !element_data.select_is_listbox() {
+                    if let Some(select) = element_data.select_data() {
+                        let size = taffy::Size {
+                            width: select.intrinsic_width as f32,
+                            height: (select.line_height + 2.0) as f32,
+                        };
+                        let mut output = compute_leaf_layout(
+                            inputs,
+                            &node.layout_style(),
+                            resolve_calc_value,
+                            |_known_size, _available_space| size,
+                        );
+                        let (line_height, baseline) = measure_line();
+                        let baseline = (output.size.height - line_height) / 2.0 + baseline;
+                        output.baselines = taffy::Baselines {
+                            first: Some(baseline),
+                            last: Some(baseline),
+                        };
+                        return output;
+                    }
                 }
                 if let Some(input_type) = element_data.normalized_input_type() {
                     match input_type {
@@ -760,6 +762,9 @@ impl LayoutPassState<'_> {
                 let is_button = node.element_data().is_some_and(|el| {
                     el.name.local == local_name!("button") || el.is_button_input()
                 });
+                let is_listbox_select = node
+                    .element_data()
+                    .is_some_and(|el| el.select_is_listbox());
                 let display = node.taffy_display();
 
                 let mut output = if node.flags.is_inline_root() {
@@ -787,6 +792,12 @@ impl LayoutPassState<'_> {
                 // rather than collapsing its content height to 0.
                 if is_button && display != Display::None {
                     self.apply_empty_button_strut(node_id, inputs, &mut output);
+                }
+
+                // WHATWG HTML §15.5.10: A listbox `<select>` (`multiple` or `size > 1`)
+                // with auto height sizes its block axis to `display_size * max_item_height`.
+                if is_listbox_select && display != Display::None {
+                    self.apply_listbox_auto_height(node_id, inputs, &mut output);
                 }
 
                 output
@@ -883,6 +894,150 @@ impl LayoutPassState<'_> {
                 last: Some(bl),
             };
         }
+        if inputs.run_mode == RunMode::PerformLayout {
+            let layout = self.nodes[dom_id].unrounded_layout_mut();
+            layout.size.height = target_height;
+        }
+    }
+
+    /// WHATWG HTML §15.5.10 / Blink `LayoutBox::ComputeLogicalHeight` for listbox `<select>`:
+    /// Sizes an auto-height listbox to `display_size * max_row_height + vertical_padding_border`,
+    /// clamped by `min-height`/`max-height`, while keeping `scrollable_overflow_rect` intact.
+    fn apply_listbox_auto_height(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        output: &mut taffy::tree::LayoutOutput,
+    ) {
+        if inputs.known_dimensions.height.is_some() {
+            return;
+        }
+        let dom_id = dom_node_id(node_id);
+        let (display_size, pb, box_sizing, min_h, max_h, font_size) = {
+            let node = &self.nodes[dom_id];
+            let style = node.layout_style();
+            if style
+                .size()
+                .height
+                .maybe_resolve(inputs.parent_size.height, resolve_calc_value)
+                .is_some()
+            {
+                return;
+            }
+            let display_size = node
+                .element_data()
+                .map(|el| el.select_display_size())
+                .unwrap_or(4);
+            let pb = style
+                .padding()
+                .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
+                + style
+                    .border()
+                    .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+            let min_h = style
+                .min_size()
+                .height
+                .maybe_resolve(inputs.parent_size.height, resolve_calc_value);
+            let max_h = style
+                .max_size()
+                .height
+                .maybe_resolve(inputs.parent_size.height, resolve_calc_value);
+            let font_size = node
+                .primary_styles()
+                .map(|s| s.clone_font_size().used_size().px())
+                .unwrap_or(13.333333);
+            (display_size, pb, style.box_sizing(), min_h, max_h, font_size)
+        };
+
+        let pb_v = pb.vertical_axis_sum();
+        let pb_h = pb.horizontal_axis_sum();
+        let content_width = (output.size.width - pb_h).max(0.0);
+
+        let row_ids: Vec<crate::NodeId> = {
+            let mut rows = Vec::new();
+            if let Some(children) = self.nodes[dom_id].layout_children.borrow().as_ref() {
+                for &cid in children.iter() {
+                    let child = &self.nodes[cid];
+                    if child.taffy_display() == Display::None {
+                        continue;
+                    }
+                    if child
+                        .element_data()
+                        .is_some_and(|el| el.name.local == local_name!("optgroup"))
+                    {
+                        if let Some(group_children) = child.layout_children.borrow().as_ref() {
+                            for &gcid in group_children.iter() {
+                                if self.nodes[gcid].taffy_display() != Display::None {
+                                    rows.push(gcid);
+                                }
+                            }
+                        }
+                    } else {
+                        rows.push(cid);
+                    }
+                }
+            }
+            rows
+        };
+
+        let mut max_item_height = 0.0_f32;
+        if inputs.run_mode == RunMode::PerformLayout {
+            for &row_id in &row_ids {
+                max_item_height = max_item_height.max(self.nodes[row_id].unrounded_layout().size.height);
+            }
+        } else {
+            let child_inputs = taffy::tree::LayoutInput {
+                run_mode: RunMode::ComputeSize,
+                sizing_mode: taffy::SizingMode::InherentSize,
+                axis: taffy::RequestedAxis::Vertical,
+                known_dimensions: taffy::Size {
+                    width: Some(content_width),
+                    height: None,
+                },
+                parent_size: taffy::Size {
+                    width: Some(content_width),
+                    height: None,
+                },
+                available_space: taffy::Size {
+                    width: AvailableSpace::Definite(content_width),
+                    height: AvailableSpace::MaxContent,
+                },
+                vertical_margins_are_collapsible: taffy::Line::FALSE,
+                ..taffy::tree::LayoutInput::HIDDEN
+            };
+            for &row_id in &row_ids {
+                let measured = self.compute_child_layout(taffy_node_id(row_id), child_inputs);
+                max_item_height = max_item_height.max(measured.size.height);
+            }
+        }
+
+        if max_item_height <= 0.0 {
+            max_item_height = font_size * 1.2 + 1.0;
+        }
+
+        let mut target_height = (display_size as f32) * max_item_height + pb_v;
+        if let Some(max_h) = max_h {
+            let max_border_h = if box_sizing == taffy::BoxSizing::ContentBox {
+                max_h + pb_v
+            } else {
+                max_h.max(pb_v)
+            };
+            target_height = target_height.min(max_border_h);
+        }
+        if let Some(min_h) = min_h {
+            let min_border_h = if box_sizing == taffy::BoxSizing::ContentBox {
+                min_h + pb_v
+            } else {
+                min_h.max(pb_v)
+            };
+            target_height = target_height.max(min_border_h);
+        }
+
+        output.size.height = target_height;
+        output.baselines = taffy::Baselines {
+            first: Some(target_height),
+            last: Some(target_height),
+        };
         if inputs.run_mode == RunMode::PerformLayout {
             let layout = self.nodes[dom_id].unrounded_layout_mut();
             layout.size.height = target_height;

@@ -409,6 +409,7 @@ impl DocumentMutator<'_> {
                         | "hidden"
                         | "placeholder"
                         | "multiple"
+                        | "label"
                         | "dir"
                         | "align"
                         | "valign"
@@ -554,6 +555,13 @@ impl DocumentMutator<'_> {
             return;
         }
 
+        if *tag == local_name!("select")
+            && (*attr == local_name!("multiple") || *attr == local_name!("size"))
+        {
+            self.doc.reconcile_select(node_id);
+            return;
+        }
+
         if *attr == local_name!("id") {
             element.id = Some(Atom::from(value));
         }
@@ -681,6 +689,7 @@ impl DocumentMutator<'_> {
                         | "hidden"
                         | "placeholder"
                         | "multiple"
+                        | "label"
                         | "dir"
                         | "align"
                         | "valign"
@@ -833,6 +842,13 @@ impl DocumentMutator<'_> {
 
         if *tag == local_name!("option") && *attr == local_name!("selected") {
             self.doc.reconcile_selected_option(node_id);
+            return;
+        }
+
+        if *tag == local_name!("select")
+            && (*attr == local_name!("multiple") || *attr == local_name!("size"))
+        {
+            self.doc.reconcile_select(node_id);
             return;
         }
 
