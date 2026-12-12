@@ -544,7 +544,16 @@ impl ElementData {
     }
 
     pub fn can_be_disabled(&self) -> bool {
-        local_names!("button", "input", "select", "textarea").contains(&self.name.local)
+        local_names!(
+            "button",
+            "input",
+            "select",
+            "textarea",
+            "fieldset",
+            "optgroup",
+            "option"
+        )
+        .contains(&self.name.local)
     }
 
     /// Whether this element is a link (an `<a>` or `<area>` element with an `href` attribute)
