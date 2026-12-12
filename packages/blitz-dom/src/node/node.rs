@@ -1521,7 +1521,11 @@ impl Node {
             y = (p.y / scale) as f32;
         }
 
-        let matches_self = self.border_box_contains_point(x, y);
+        let matches_border_box = self.border_box_contains_point(x, y);
+        let matches_outside_marker = !matches_border_box
+            && self
+                .outside_list_marker_rect()
+                .is_some_and(|rect| rect.contains(kurbo::Point::new(f64::from(x), f64::from(y))));
 
         // CSS Masking Level 1 §7.1: pointer events must not be dispatched on
         // clipped (non-visible) regions of a clip-path shape, including descendants.
@@ -1535,7 +1539,7 @@ impl Node {
         // Root overflow belongs to the viewport, not to the root's own box.
         let clipped = self.containing_block().is_some() && self.overflow_excludes_point(x, y);
         if clipped {
-            return (matches_self && !pointer_events_none).then_some(HitResult {
+            return (matches_border_box && !pointer_events_none).then_some(HitResult {
                 node_id: self.id,
                 x,
                 y,
@@ -1553,7 +1557,7 @@ impl Node {
 
         // Descendants overwrite, so the innermost scrollbar wins.
         // Scrollbar coordinates are border-box relative (unscrolled).
-        if matches_self
+        if matches_border_box
             && !pointer_events_none
             && let Some(sb) = self.scrollbar_at_local(
                 (x - self.scroll_offset().x as f32) as f64,
@@ -1660,8 +1664,8 @@ impl Node {
             }
         }
 
-        // Self (this node)
-        if matches_self && !pointer_events_none {
+        // Self (this node, including an unclipped outside ::marker box)
+        if (matches_border_box || matches_outside_marker) && !pointer_events_none {
             return Some(HitResult {
                 node_id: self.id,
                 x,
@@ -2000,6 +2004,52 @@ impl Node {
             }
         }
         true
+    }
+
+    /// Bounding box of an outside `::marker` in this node's border-box CSS
+    /// coordinates (CSS Lists Level 3 §3.2), shared by paint, culling
+    /// (`paint_bounds`), and hit testing (`hit_inner`).
+    pub fn outside_list_marker_rect(&self) -> Option<KurboRect> {
+        let element = self.element_data()?;
+        let crate::node::ListItemLayout {
+            marker,
+            position: crate::node::ListItemLayoutPosition::Outside(layout),
+        } = element.list_item_data.as_deref()?
+        else {
+            return None;
+        };
+
+        let scale = layout.scale().max(1e-6);
+        let x_padding = match marker {
+            crate::node::Marker::Char(_) => 8.0,
+            crate::node::Marker::String(_) => 0.0,
+        };
+        let marker_width = layout.full_width() / scale;
+        let marker_height = layout.height() / scale;
+        let item_layout = self.final_layout();
+        let x0 = -(marker_width + x_padding);
+
+        let y_offset = if let (Some((text_layout, first_text_line)), Some(first_marker_line)) = (
+            element
+                .inline_layout_data
+                .as_ref()
+                .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?))),
+            layout.lines().next(),
+        ) {
+            first_text_line.metrics().baseline / text_layout.layout.scale().max(1e-6)
+                - first_marker_line.metrics().baseline / scale
+                + text_layout.block_offset
+        } else {
+            0.0
+        };
+        let y0 = item_layout.padding.top + item_layout.border.top + y_offset;
+
+        Some(KurboRect::new(
+            f64::from(x0),
+            f64::from(y0),
+            f64::from(x0 + marker_width),
+            f64::from(y0 + marker_height),
+        ))
     }
 
     /// CSS Backgrounds & Borders Level 3 §5.3: the area outside the curve of
