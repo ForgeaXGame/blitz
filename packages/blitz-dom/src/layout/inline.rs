@@ -801,10 +801,15 @@ impl LayoutPassState<'_> {
             0.0
         };
 
-        // A forced line break (e.g. `<br>` or a preserved newline) at the end of the inline
-        // content ends the final line box without starting a new one. Parley still emits an
-        // empty line after it (so that editors have a line to place the cursor on), so that
-        // line is excluded from the measured height (and from the last baseline).
+        // CSS 2.1 §9.4.2: a trailing empty line box with no text, preserved whitespace,
+        // or in-flow inline boxes does not exist. Parley emits such a phantom trailing
+        // line after a trailing forced break (`BreakReason::Explicit`, e.g. `<br>` or
+        // `\n`, for editor cursor placement) and after a trailing overflowing inline box
+        // (`BreakReason::Emergency`, when `break_next` starts a new line right at EOF).
+        // Sum only the preceding real lines directly rather than subtracting from
+        // `layout.height()`, because Parley's own `BreakLines::drop` already excludes
+        // `last_line` when its internal `item_range` is empty (e.g. box-only layouts)
+        // but retains it when an empty trailing text run slice is present.
         let line_count = inline_layout.layout.len();
         let mut trailing_empty_line = None;
         if line_count >= 2
@@ -812,12 +817,21 @@ impl LayoutPassState<'_> {
                 inline_layout.layout.get(line_count - 2),
                 inline_layout.layout.get(line_count - 1),
             )
-            && prev_line.break_reason() == BreakReason::Explicit
+            && matches!(
+                prev_line.break_reason(),
+                BreakReason::Explicit | BreakReason::Emergency
+            )
             && last_line.text_range().is_empty()
             && last_line.items().next().is_none()
         {
-            height -= last_line.metrics().line_height;
-            trailing_empty_line = Some(line_count - 1);
+            let last_idx = line_count - 1;
+            height = inline_layout
+                .layout
+                .lines()
+                .take(last_idx)
+                .map(|line| f64::from(line.metrics().line_height))
+                .sum::<f64>() as f32;
+            trailing_empty_line = Some(last_idx);
         }
 
         #[cfg(feature = "floats")]
