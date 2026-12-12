@@ -441,9 +441,7 @@ fn collect_layout_children_with_wrap(
         if el.text_input_is_multiline().is_some() {
             create_text_editor(doc, container_node_id);
             return;
-        } else if tag_name == "input"
-            && matches!(el.attr(local_name!("type")), Some("checkbox" | "radio"))
-        {
+        } else if matches!(el.normalized_input_type(), Some("checkbox" | "radio")) {
             let appearance_none = doc.nodes[container_node_id]
                 .primary_styles()
                 .is_some_and(|s| s.clone_appearance() == style::values::specified::Appearance::None);
@@ -953,10 +951,8 @@ pub(crate) fn find_inline_layout_embedded_boxes(
         match &node.data {
             NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
                 // if the input type is hidden, hide it
-                if *element_data.name.local == *"input" {
-                    if let Some("hidden") = element_data.attr(local_name!("type")) {
-                        return;
-                    }
+                if element_data.normalized_input_type() == Some("hidden") {
+                    return;
                 }
 
                 let display = node.display_style().unwrap_or(Display::inline());
@@ -1144,10 +1140,8 @@ pub(crate) fn build_inline_layout_into(
         match &node.data {
             NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
                 // if the input type is hidden, hide it
-                if *element_data.name.local == *"input" {
-                    if let Some("hidden") = element_data.attr(local_name!("type")) {
-                        return;
-                    }
+                if element_data.normalized_input_type() == Some("hidden") {
+                    return;
                 }
 
                 let display = node.display_style().unwrap_or(Display::inline());

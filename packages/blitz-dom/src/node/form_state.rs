@@ -19,15 +19,6 @@ use super::{ElementData, Node};
 use crate::document::valid_number_value;
 
 impl ElementData {
-    /// Returns the ASCII-lowercased `<input type="...">` keyword (defaulting to `"text"`),
-    /// or `None` for non-`<input>` elements.
-    pub(crate) fn input_type_keyword(&self) -> Option<&str> {
-        if self.name.local != local_name!("input") {
-            return None;
-        }
-        Some(self.attr(local_name!("type")).unwrap_or("text"))
-    }
-
     /// Whether this element is a text-entry `<input>` or `<textarea>` that accepts
     /// `readonly` / `placeholder` and is mutable (`:read-write`) when neither
     /// `readonly` nor disabled.
@@ -35,15 +26,22 @@ impl ElementData {
         if self.name.local == local_name!("textarea") {
             return true;
         }
-        let Some(kind) = self.input_type_keyword() else {
+        let Some(kind) = self.normalized_input_type() else {
             return false;
         };
-        ![
-            "hidden", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset",
-            "button",
-        ]
-        .iter()
-        .any(|excluded| kind.eq_ignore_ascii_case(excluded))
+        !matches!(
+            kind,
+            "hidden"
+                | "range"
+                | "color"
+                | "checkbox"
+                | "radio"
+                | "file"
+                | "submit"
+                | "image"
+                | "reset"
+                | "button"
+        )
     }
 
     /// Whether this element supports the `placeholder` attribute (HTML §4.10.5).
@@ -51,12 +49,13 @@ impl ElementData {
         if self.name.local == local_name!("textarea") {
             return true;
         }
-        let Some(kind) = self.input_type_keyword() else {
+        let Some(kind) = self.normalized_input_type() else {
             return false;
         };
-        ["text", "search", "url", "tel", "email", "password", "number"]
-            .iter()
-            .any(|supported| kind.eq_ignore_ascii_case(supported))
+        matches!(
+            kind,
+            "text" | "search" | "url" | "tel" | "email" | "password" | "number"
+        )
     }
 
     /// Whether this element supports the `required` attribute (`:required` / `:optional`).
@@ -64,10 +63,11 @@ impl ElementData {
         match self.name.local.as_ref() {
             "select" | "textarea" => true,
             "input" => {
-                let kind = self.attr(local_name!("type")).unwrap_or("text");
-                !["hidden", "range", "color", "button", "submit", "reset", "image"]
-                    .iter()
-                    .any(|excluded| kind.eq_ignore_ascii_case(excluded))
+                let kind = self.normalized_input_type().unwrap_or("text");
+                !matches!(
+                    kind,
+                    "hidden" | "range" | "color" | "button" | "submit" | "reset" | "image"
+                )
             }
             _ => false,
         }
@@ -279,11 +279,8 @@ impl Node {
             "select" => true,
             "textarea" => !el.has_attr(local_name!("readonly")),
             "input" => {
-                let kind = el.attr(local_name!("type")).unwrap_or("text");
-                if ["hidden", "reset", "button"]
-                    .iter()
-                    .any(|barred| kind.eq_ignore_ascii_case(barred))
-                {
+                let kind = el.normalized_input_type().unwrap_or("text");
+                if matches!(kind, "hidden" | "reset" | "button") {
                     return false;
                 }
                 if el.is_text_or_temporal_input() && el.has_attr(local_name!("readonly")) {
@@ -304,12 +301,12 @@ impl Node {
             return None;
         }
         let el = self.element_data()?;
-        let kind = el.input_type_keyword()?;
-        if kind.eq_ignore_ascii_case("range") {
+        let kind = el.normalized_input_type()?;
+        if kind == "range" {
             // HTML `<input type="range">` always clamps its value within [min, max].
             return Some(true);
         }
-        if !kind.eq_ignore_ascii_case("number") {
+        if kind != "number" {
             return None;
         }
         let min = el
@@ -418,18 +415,18 @@ impl Node {
                 check_length_constraints(el, &val)
             }
             "input" => {
-                let kind = el.attr(local_name!("type")).unwrap_or("text");
-                if kind.eq_ignore_ascii_case("checkbox") {
+                let kind = el.normalized_input_type().unwrap_or("text");
+                if kind == "checkbox" {
                     return !required || el.checkbox_input_checked() == Some(true);
                 }
-                if kind.eq_ignore_ascii_case("radio") {
+                if kind == "radio" {
                     return !required || el.checkbox_input_checked() == Some(true);
                 }
-                if kind.eq_ignore_ascii_case("range") || kind.eq_ignore_ascii_case("color") {
+                if matches!(kind, "range" | "color") {
                     return true;
                 }
                 let val = self.current_text_value().unwrap_or_default();
-                if kind.eq_ignore_ascii_case("number") {
+                if kind == "number" {
                     if !val.is_empty() && !valid_number_value(&val) {
                         return false;
                     }
@@ -445,10 +442,10 @@ impl Node {
                     return false;
                 }
                 if !val.is_empty() {
-                    if kind.eq_ignore_ascii_case("email") && !is_valid_email_value(&val) {
+                    if kind == "email" && !is_valid_email_value(el, &val) {
                         return false;
                     }
-                    if kind.eq_ignore_ascii_case("url") && !is_valid_url_value(&val) {
+                    if kind == "url" && !is_valid_url_value(&val) {
                         return false;
                     }
                 }
@@ -656,7 +653,7 @@ fn check_length_constraints(el: &ElementData, val: &str) -> bool {
     true
 }
 
-fn is_valid_email_value(val: &str) -> bool {
+fn is_single_email_valid(val: &str) -> bool {
     let Some((local, domain)) = val.split_once('@') else {
         return false;
     };
@@ -672,6 +669,13 @@ fn is_valid_email_value(val: &str) -> bool {
         return false;
     }
     true
+}
+
+fn is_valid_email_value(el: &ElementData, val: &str) -> bool {
+    if el.has_attr(local_name!("multiple")) {
+        return val.split(',').all(|part| is_single_email_valid(part.trim()));
+    }
+    is_single_email_valid(val)
 }
 
 fn is_valid_url_value(val: &str) -> bool {
@@ -854,5 +858,119 @@ mod tests {
         assert_eq!(text_color_rgb(&doc, prog), (90, 80, 70));
         assert_eq!(text_color_rgb(&doc, det), (40, 50, 60));
         assert_eq!(text_color_rgb(&doc, p_en), (12, 34, 56));
+    }
+
+    #[test]
+    fn input_type_normalization_handles_unknown_and_mixed_case_keywords() {
+        let mut doc = make_doc("");
+        let root_id = doc.root_node().id;
+        let (
+            omitted,
+            unknown,
+            upper_text,
+            upper_hidden,
+            upper_check,
+            upper_radio,
+            upper_submit,
+            upper_reset,
+            upper_button,
+            upper_number,
+        ) = {
+            let mut m = doc.mutate();
+            let html = m.create_element(qual_name!("html", html), vec![]);
+            let body = m.create_element(qual_name!("body", html), vec![]);
+            let omitted = m.create_element(qual_name!("input", html), vec![]);
+            let unknown = m.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "unknown-probe"), attr("value", "fallback")],
+            );
+            let upper_text = m.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "TEXT"), attr("placeholder", "hi")],
+            );
+            let upper_hidden = m.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "HIDDEN")],
+            );
+            let upper_check = m.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "CHECKBOX"), attr("checked", "")],
+            );
+            let upper_radio = m.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "RADIO"), attr("name", "g")],
+            );
+            let upper_submit = m.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "SUBMIT")],
+            );
+            let upper_reset = m.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "RESET")],
+            );
+            let upper_button = m.create_element(
+                qual_name!("input", html),
+                vec![attr("type", "BUTTON"), attr("value", "Go")],
+            );
+            let upper_number = m.create_element(
+                qual_name!("input", html),
+                vec![
+                    attr("type", "NUMBER"),
+                    attr("min", "0"),
+                    attr("max", "10"),
+                    attr("value", "99"),
+                ],
+            );
+            m.append_children(
+                body,
+                &[
+                    omitted,
+                    unknown,
+                    upper_text,
+                    upper_hidden,
+                    upper_check,
+                    upper_radio,
+                    upper_submit,
+                    upper_reset,
+                    upper_button,
+                    upper_number,
+                ],
+            );
+            m.append_children(html, &[body]);
+            m.append_children(root_id, &[html]);
+            (
+                omitted,
+                unknown,
+                upper_text,
+                upper_hidden,
+                upper_check,
+                upper_radio,
+                upper_submit,
+                upper_reset,
+                upper_button,
+                upper_number,
+            )
+        };
+        doc.resolve(0.0);
+
+        assert_eq!(doc.nodes[omitted].element_data().unwrap().normalized_input_type(), Some("text"));
+        assert_eq!(doc.nodes[unknown].element_data().unwrap().normalized_input_type(), Some("text"));
+        assert!(doc.nodes[unknown].element_data().unwrap().text_input_data().is_some());
+        assert!(doc.nodes[unknown].final_layout().size.width > 50.0);
+        assert!(doc.nodes[unknown].final_layout().size.height > 10.0);
+        assert_eq!(doc.nodes[upper_text].element_data().unwrap().normalized_input_type(), Some("text"));
+        assert!(doc.nodes[upper_text].is_placeholder_shown());
+        assert_eq!(doc.nodes[upper_hidden].element_data().unwrap().normalized_input_type(), Some("hidden"));
+        assert_eq!(doc.nodes[upper_check].element_data().unwrap().normalized_input_type(), Some("checkbox"));
+        assert_eq!(doc.nodes[upper_check].element_data().unwrap().checkbox_input_checked(), Some(true));
+        assert_eq!(doc.nodes[upper_radio].element_data().unwrap().normalized_input_type(), Some("radio"));
+        assert_eq!(doc.nodes[upper_submit].element_data().unwrap().normalized_input_type(), Some("submit"));
+        assert!(doc.nodes[upper_submit].element_data().unwrap().is_button_input());
+        assert_eq!(doc.nodes[upper_submit].text_content(), "Submit");
+        assert_eq!(doc.nodes[upper_reset].element_data().unwrap().normalized_input_type(), Some("reset"));
+        assert_eq!(doc.nodes[upper_reset].text_content(), "Reset");
+        assert_eq!(doc.nodes[upper_button].element_data().unwrap().normalized_input_type(), Some("button"));
+        assert_eq!(doc.nodes[upper_number].element_data().unwrap().normalized_input_type(), Some("number"));
+        assert!(doc.nodes[upper_number].is_out_of_range());
     }
 }

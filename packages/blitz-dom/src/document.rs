@@ -808,8 +808,8 @@ impl BaseDocument {
             return Vec::new();
         };
         if !node
-            .attr(local_name!("type"))
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
+            .element_data()
+            .is_some_and(|el| el.normalized_input_type() == Some("radio"))
         {
             return Vec::new();
         }
@@ -821,10 +821,8 @@ impl BaseDocument {
         TreeTraverser::new_with_root(self, node.tree_root_id())
             .filter(|id| {
                 let peer = &self.nodes[*id];
-                peer.data.is_element_with_tag_name(&local_name!("input"))
-                    && peer
-                        .attr(local_name!("type"))
-                        .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
+                peer.element_data()
+                    .is_some_and(|el| el.normalized_input_type() == Some("radio"))
                     && peer.attr(local_name!("name")) == Some(name)
                     && self.form_owner(*id) == form
             })
@@ -4177,8 +4175,7 @@ impl BaseDocument {
     fn is_number_input(&self, node_id: NodeId) -> bool {
         self.get_node(node_id)
             .and_then(|node| node.element_data())
-            .and_then(|element| element.attr(local_name!("type")))
-            .is_some_and(|value| value.eq_ignore_ascii_case("number"))
+            .is_some_and(|element| element.normalized_input_type() == Some("number"))
     }
 
     /// Native editors retain an incomplete draft, while HTML's number value

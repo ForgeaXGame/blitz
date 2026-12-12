@@ -81,11 +81,10 @@ impl ElementCx<'_, '_> {
             return false;
         }
         let button = self.node.local_name() == "button"
-            || (self.node.local_name() == "input"
-                && matches!(
-                    self.node.attr(local_name!("type")),
-                    Some("button" | "submit" | "reset")
-                ));
+            || matches!(
+                self.element.normalized_input_type(),
+                Some("button" | "submit" | "reset")
+            );
         if !button
             && self.element.text_input_data().is_none()
             && self.element.select_data().is_none()
@@ -330,7 +329,6 @@ impl ElementCx<'_, '_> {
             return;
         }
 
-        let type_attr = self.node.attr(local_name!("type"));
         let disabled = self.node.attr(local_name!("disabled")).is_some();
 
         let accent_color = if disabled {
@@ -348,7 +346,7 @@ impl ElementCx<'_, '_> {
         }
         let center = bounds.center();
         let frame = Rect::from_center_size(center, (side, side));
-        let radio = type_attr == Some("radio");
+        let radio = self.element.normalized_input_type() == Some("radio");
         let radius = if radio { side / 2.0 } else { 2.0 * self.scale };
         let contrast = if self.control_uses_dark_contrast() {
             Color::from_rgb8(59, 59, 59)
