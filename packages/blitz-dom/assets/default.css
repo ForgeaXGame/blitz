@@ -220,6 +220,7 @@ fieldset {
 
 legend {
     display: block;
+    inline-size: fit-content;
     padding-inline-start: 2px;
     padding-inline-end: 2px;
 }
