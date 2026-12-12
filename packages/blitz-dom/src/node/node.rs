@@ -1524,6 +1524,12 @@ impl Node {
         let size = self.final_layout().size;
         let matches_self = !(x < 0.0 || x > size.width || y < 0.0 || y > size.height);
 
+        // CSS Masking Level 1 §7.1: pointer events must not be dispatched on
+        // clipped (non-visible) regions of a clip-path shape, including descendants.
+        if self.clip_path_excludes_point(x, y) {
+            return None;
+        }
+
         // The scrollport stays in the transformed border box; content scrolls
         // inside it. Reject clipped descendants before adding the local scroll
         // offset, so content above a scroller cannot steal a sibling's hit.
@@ -1802,6 +1808,21 @@ impl Node {
             let box_style = style.get_box();
             box_style.overflow_x != Overflow::Visible || box_style.overflow_y != Overflow::Visible
         })
+    }
+
+    fn clip_path_excludes_point(&self, x: f32, y: f32) -> bool {
+        use style::values::computed::basic_shape::ClipPath;
+        let Some(style) = self.primary_styles() else {
+            return false;
+        };
+        if matches!(style.clone_clip_path(), ClipPath::None) {
+            return false;
+        }
+        let boxes = crate::ClipPathReferenceBoxes::from_layout(self.final_layout());
+        let Some((path, fill_rule)) = crate::resolve_clip_path(&style, boxes) else {
+            return false;
+        };
+        !crate::clip_path_contains_point(&path, fill_rule, kurbo::Point::new(x as f64, y as f64))
     }
 
     fn overflow_excludes_point(&self, x: f32, y: f32) -> bool {
