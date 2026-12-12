@@ -1521,8 +1521,7 @@ impl Node {
             y = (p.y / scale) as f32;
         }
 
-        let size = self.final_layout().size;
-        let matches_self = !(x < 0.0 || x > size.width || y < 0.0 || y > size.height);
+        let matches_self = self.border_box_contains_point(x, y);
 
         // CSS Masking Level 1 §7.1: pointer events must not be dispatched on
         // clipped (non-visible) regions of a clip-path shape, including descendants.
@@ -1913,16 +1912,146 @@ impl Node {
         !crate::clip_path_contains_point(&path, fill_rule, kurbo::Point::new(x as f64, y as f64))
     }
 
+    /// Resolves CSS `border-radius` corner radii `(rx, ry)` in CSS pixels for
+    /// `[top_left, top_right, bottom_right, bottom_left]`, applying the CSS
+    /// Backgrounds & Borders Level 3 §5.5 proportional overlap scaling factor.
+    fn resolve_border_radii(style: &ComputedValues, width: f32, height: f32) -> [(f32, f32); 4] {
+        if width <= 0.0 || height <= 0.0 {
+            return [(0.0, 0.0); 4];
+        }
+        let resolve_w = CSSPixelLength::new(width);
+        let resolve_h = CSSPixelLength::new(height);
+        let s_border = style.get_border();
+        let resolve_corner = |r: &style::values::computed::BorderCornerRadius| -> (f32, f32) {
+            (
+                r.0.width.0.resolve(resolve_w).px().max(0.0),
+                r.0.height.0.resolve(resolve_h).px().max(0.0),
+            )
+        };
+        let mut radii = [
+            resolve_corner(&s_border.border_top_left_radius),
+            resolve_corner(&s_border.border_top_right_radius),
+            resolve_corner(&s_border.border_bottom_right_radius),
+            resolve_corner(&s_border.border_bottom_left_radius),
+        ];
+        if radii.iter().all(|&(rx, ry)| rx == 0.0 && ry == 0.0) {
+            return radii;
+        }
+        let mut f = 1.0_f32;
+        for (sum, limit) in [
+            (radii[0].0 + radii[1].0, width),
+            (radii[3].0 + radii[2].0, width),
+            (radii[0].1 + radii[3].1, height),
+            (radii[1].1 + radii[2].1, height),
+        ] {
+            if sum > 0.0 {
+                f = f.min(limit / sum);
+            }
+        }
+        if f < 1.0 {
+            for (rx, ry) in &mut radii {
+                *rx *= f;
+                *ry *= f;
+            }
+        }
+        radii
+    }
+
+    /// Tests whether `(x, y)` lies inside the rounded rectangle `[0, w] × [0, h]`
+    /// with elliptical corner radii `[top_left, top_right, bottom_right, bottom_left]`.
+    #[inline]
+    fn rounded_rect_contains_point(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [(f32, f32); 4],
+    ) -> bool {
+        if x < 0.0 || x > w || y < 0.0 || y > h {
+            return false;
+        }
+        let [(tl_x, tl_y), (tr_x, tr_y), (br_x, br_y), (bl_x, bl_y)] = radii;
+        if tl_x > 0.0 && tl_y > 0.0 && x < tl_x && y < tl_y {
+            let dx = (x - tl_x) / tl_x;
+            let dy = (y - tl_y) / tl_y;
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        if tr_x > 0.0 && tr_y > 0.0 && x > w - tr_x && y < tr_y {
+            let dx = (x - (w - tr_x)) / tr_x;
+            let dy = (y - tr_y) / tr_y;
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        if br_x > 0.0 && br_y > 0.0 && x > w - br_x && y > h - br_y {
+            let dx = (x - (w - br_x)) / br_x;
+            let dy = (y - (h - br_y)) / br_y;
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        if bl_x > 0.0 && bl_y > 0.0 && x < bl_x && y > h - bl_y {
+            let dx = (x - bl_x) / bl_x;
+            let dy = (y - (h - bl_y)) / bl_y;
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// CSS Backgrounds & Borders Level 3 §5.3: the area outside the curve of
+    /// the border edge does not accept pointer events on behalf of the element.
+    fn border_box_contains_point(&self, x: f32, y: f32) -> bool {
+        let size = self.final_layout().size;
+        if x < 0.0 || x > size.width || y < 0.0 || y > size.height {
+            return false;
+        }
+        let Some(style) = self.primary_styles() else {
+            return true;
+        };
+        let radii = Self::resolve_border_radii(&style, size.width, size.height);
+        Self::rounded_rect_contains_point(x, y, size.width, size.height, radii)
+    }
+
     fn overflow_excludes_point(&self, x: f32, y: f32) -> bool {
         use style::values::computed::Overflow;
         self.primary_styles().is_some_and(|style| {
             let layout = self.final_layout();
             let border = layout.border;
             let size = layout.size;
-            (!matches!(style.get_box().overflow_x, Overflow::Visible)
-                && (x < border.left || x > size.width - border.right))
-                || (!matches!(style.get_box().overflow_y, Overflow::Visible)
-                    && (y < border.top || y > size.height - border.bottom))
+            let clips_x = !matches!(style.get_box().overflow_x, Overflow::Visible);
+            let clips_y = !matches!(style.get_box().overflow_y, Overflow::Visible);
+            if (clips_x && (x < border.left || x > size.width - border.right))
+                || (clips_y && (y < border.top || y > size.height - border.bottom))
+            {
+                return true;
+            }
+            if clips_x && clips_y {
+                let radii = Self::resolve_border_radii(&style, size.width, size.height);
+                if radii.iter().any(|&(rx, ry)| rx > 0.0 && ry > 0.0) {
+                    let inner = [
+                        ((radii[0].0 - border.left).max(0.0), (radii[0].1 - border.top).max(0.0)),
+                        ((radii[1].0 - border.right).max(0.0), (radii[1].1 - border.top).max(0.0)),
+                        ((radii[2].0 - border.right).max(0.0), (radii[2].1 - border.bottom).max(0.0)),
+                        ((radii[3].0 - border.left).max(0.0), (radii[3].1 - border.bottom).max(0.0)),
+                    ];
+                    let pw = (size.width - border.left - border.right).max(0.0);
+                    let ph = (size.height - border.top - border.bottom).max(0.0);
+                    if !Self::rounded_rect_contains_point(
+                        x - border.left,
+                        y - border.top,
+                        pw,
+                        ph,
+                        inner,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            false
         })
     }
 
