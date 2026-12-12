@@ -20,7 +20,7 @@ use crate::text::DrawTextContext;
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
 use anyrender::{PaintScene, Scene};
 use blitz_dom::node::{
-    ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
+    ListItemLayout, ListItemLayoutPosition, NodeData, RasterImageData, TextInputData,
     TextNodeData,
 };
 use blitz_dom::{BaseDocument, ElementData, Node, NodeId, hoisted_child_position, local_name};
@@ -2140,46 +2140,15 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_marker(&self, scene: &mut impl PaintScene, pos: Point) {
+    fn draw_marker(&self, scene: &mut impl PaintScene, _pos: Point) {
         if let Some(ListItemLayout {
-            marker,
             position: ListItemLayoutPosition::Outside(layout),
+            ..
         }) = self.list_item
+            && let Some(rect) = self.node.outside_list_marker_rect()
         {
-            // Right align and pad the bullet when rendering outside
-            let x_padding = match marker {
-                Marker::Char(_) => 8.0,
-                Marker::String(_) => 0.0,
-            };
-            // Outside markers are placed outside the list item's border box
-            // (`pos` is the origin of its content box)
-            let item_layout = self.node.final_layout();
-            let x_offset = -(layout.full_width() / layout.scale()
-                + x_padding
-                + item_layout.padding.left
-                + item_layout.border.left);
-
-            // Align the marker with the baseline of the first line of text in the list item
-            let y_offset = if let Some((text_layout, first_text_line)) = &self
-                .element
-                .inline_layout_data
-                .as_ref()
-                .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?)))
-            {
-                first_text_line.metrics().baseline / text_layout.layout.scale()
-                    - layout.lines().next().unwrap().metrics().baseline / layout.scale()
-                    + text_layout.block_offset
-            } else {
-                0.0
-            };
-
-            let pos = Point {
-                x: pos.x + x_offset as f64,
-                y: pos.y + y_offset as f64,
-            };
-
             let transform =
-                self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+                self.transform * Affine::translate((rect.x0 * self.scale, rect.y0 * self.scale));
 
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             crate::text::stroke_text(

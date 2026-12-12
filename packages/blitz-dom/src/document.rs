@@ -4992,6 +4992,51 @@ mod hover_state_tests {
         // Interior (50, 50) hits `child`.
         assert_eq!(doc.hit(50.0, 50.0).unwrap().node_id, child);
     }
+
+    /// CSS Lists Level 3 §3.2: an outside `::marker` box belongs to its `<li>`
+    /// for hit testing, so clicking the outside marker hits the `<li>` rather
+    /// than falling through to the parent `<ol>`/`<ul>`.
+    #[test]
+    fn outside_list_marker_hits_list_item() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let style = |value: &str| Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![style("margin:0")]);
+        let ol = mutator.create_element(
+            qual_name!("ol", html),
+            vec![style("margin:0;padding-left:40px")],
+        );
+        let li = mutator.create_element(qual_name!("li", html), vec![]);
+        let text = mutator.create_text_node("First item");
+        mutator.append_children(li, &[text]);
+        mutator.append_children(ol, &[li]);
+        mutator.append_children(body, &[ol]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        let marker_rect = doc.nodes[li]
+            .outside_list_marker_rect()
+            .expect("expected outside list marker rect");
+        let li_pos = doc.nodes[li].absolute_position(0.0, 0.0);
+        let hit_x = li_pos.x + ((marker_rect.x0 + marker_rect.x1) * 0.5) as f32;
+        let hit_y = li_pos.y + ((marker_rect.y0 + marker_rect.y1) * 0.5) as f32;
+        assert!(hit_x < li_pos.x, "marker center must be left of li border box");
+
+        let hit = doc.hit(hit_x, hit_y).expect("expected hit on outside marker");
+        assert_eq!(hit.node_id, li);
+    }
 }
 
 #[cfg(test)]
