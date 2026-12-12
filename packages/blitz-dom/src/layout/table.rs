@@ -17,6 +17,7 @@ use style::values::generics::Optional;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::{
     Atom, computed_values::border_collapse::T as BorderCollapse,
+    computed_values::caption_side::T as CaptionSide,
     computed_values::table_layout::T as TableLayout, values::computed::BorderStyle,
 };
 use style_traits::values::specified::AllowedNumericType;
@@ -48,6 +49,8 @@ pub struct TableContext {
     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
     pub border_style: Option<ServoArc<Border>>,
     pub border_collapse: BorderCollapse,
+    /// Number of top table-caption boxes occupying the leading rows of the grid
+    pub top_caption_count: u16,
     /// Backing storage for `calc()` track sizes synthesised by the table layout code.
     /// Taffy stores calc values as raw pointers, so these must outlive the `style`.
     #[allow(dead_code)]
@@ -68,7 +71,16 @@ pub struct TableCell {
     pub row: u16,
     /// Index of the column the cell originates in
     pub column: u16,
+    /// Whether this grid item is a `display: table-caption` box rather than a data cell
+    pub is_caption: bool,
     style: taffy::Style<Atom>,
+}
+
+#[derive(Debug, Clone)]
+struct TableCaption {
+    node_id: NodeId,
+    style: taffy::Style<Atom>,
+    is_top: bool,
 }
 
 /// Tracks the current column position while walking the table's cells, so that
@@ -204,6 +216,7 @@ pub(crate) fn build_table_context(
     table_root_node_id: NodeId,
 ) -> (TableContext, Vec<NodeId>) {
     let mut cells: Vec<TableCell> = Vec::new();
+    let mut captions: Vec<TableCaption> = Vec::new();
     let mut oof_children: Vec<(NodeId, taffy::Position)> = Vec::new();
     let mut rows: Vec<TableRow> = Vec::new();
     let mut row = 0u16;
@@ -282,6 +295,7 @@ pub(crate) fn build_table_context(
                 &mut row,
                 &mut cursor,
                 &mut cells,
+                &mut captions,
                 &mut oof_children,
                 &mut rows,
                 &mut column_sizes,
@@ -305,7 +319,10 @@ pub(crate) fn build_table_context(
         column_sizes.pop();
         columns.pop();
     }
-    let num_columns = cursor.num_columns.max(column_sizes.len() as u16);
+    let num_columns = cursor
+        .num_columns
+        .max(column_sizes.len() as u16)
+        .max(if captions.is_empty() { 0 } else { 1 });
     column_sizes.resize(num_columns as usize, remaining_column);
     if is_fixed {
         // In the fixed table layout algorithm, percentage column widths resolve against
@@ -344,15 +361,66 @@ pub(crate) fn build_table_context(
         }
     }
 
+    let (top_captions, bottom_captions): (Vec<_>, Vec<_>) =
+        captions.into_iter().partition(|caption| caption.is_top);
+    let top_caption_count = top_captions.len() as u16;
+    let bottom_caption_count = bottom_captions.len() as u16;
+
+    if top_caption_count > 0 {
+        for cell in &mut cells {
+            cell.style.grid_row.start = style_helpers::line((cell.row + 1 + top_caption_count) as i16);
+        }
+    }
+
+    if top_caption_count > 0 || bottom_caption_count > 0 {
+        let mut all_cells =
+            Vec::with_capacity(top_captions.len() + cells.len() + bottom_captions.len());
+        for (i, mut caption) in top_captions.into_iter().enumerate() {
+            caption.style.grid_column = taffy::Line {
+                start: style_helpers::line(1),
+                end: style_helpers::line(-1),
+            };
+            caption.style.grid_row = taffy::Line {
+                start: style_helpers::line((i + 1) as i16),
+                end: style_helpers::span(1),
+            };
+            all_cells.push(TableCell {
+                node_id: caption.node_id,
+                row: 0,
+                column: 0,
+                is_caption: true,
+                style: caption.style,
+            });
+        }
+        all_cells.extend(cells);
+        for (i, mut caption) in bottom_captions.into_iter().enumerate() {
+            caption.style.grid_column = taffy::Line {
+                start: style_helpers::line(1),
+                end: style_helpers::line(-1),
+            };
+            caption.style.grid_row = taffy::Line {
+                start: style_helpers::line((row + top_caption_count + 1 + i as u16) as i16),
+                end: style_helpers::span(1),
+            };
+            all_cells.push(TableCell {
+                node_id: caption.node_id,
+                row: 0,
+                column: 0,
+                is_caption: true,
+                style: caption.style,
+            });
+        }
+        cells = all_cells;
+    }
+
     style.grid_template_columns = column_sizes.into_iter().map(|dim| dim.into()).collect();
     // A row's `height` is a minimum: the row grows to fit the content of its cells.
     // Excess table height is distributed to unconstrained rows (via the stretching of
     // `auto` tracks) if there are any, and to all rows otherwise. So constrained rows
     // use a `max-content` (rather than `auto`) maximum when there are unconstrained rows.
     let has_unconstrained_rows = rows.iter().any(|row| !row.is_constrained);
-    style.grid_template_rows = rows
-        .iter()
-        .map(|row| {
+    style.grid_template_rows = std::iter::repeat_n(style_helpers::auto(), top_caption_count as usize)
+        .chain(rows.iter().map(|row| {
             let min = match row.height {
                 Some(height) => style_helpers::length(height),
                 None => style_helpers::auto(),
@@ -363,7 +431,11 @@ pub(crate) fn build_table_context(
                 style_helpers::auto()
             };
             style_helpers::minmax(min, max)
-        })
+        }))
+        .chain(std::iter::repeat_n(
+            style_helpers::auto(),
+            bottom_caption_count as usize,
+        ))
         .collect();
 
     style.gap = match border_collapse {
@@ -428,6 +500,7 @@ pub(crate) fn build_table_context(
             computed_grid_info: AtomicRefCell::new(None),
             border_collapse,
             border_style: first_cell_border,
+            top_caption_count,
             calc_values,
         },
         layout_children,
@@ -548,6 +621,7 @@ fn collect_table_cells(
     row: &mut u16,
     cursor: &mut ColumnCursor,
     cells: &mut Vec<TableCell>,
+    captions: &mut Vec<TableCaption>,
     oof_children: &mut Vec<(NodeId, taffy::Position)>,
     rows: &mut Vec<TableRow>,
     columns: &mut Vec<TrackSizingFunction>,
@@ -579,6 +653,18 @@ fn collect_table_cells(
         return;
     }
 
+    if display.outside() == DisplayOutside::TableCaption {
+        let stylo_style = node.primary_styles().unwrap();
+        let is_top = stylo_style.get_inherited_table().caption_side != CaptionSide::Bottom;
+        let style = table_taffy_style(&stylo_style, wm);
+        captions.push(TableCaption {
+            node_id,
+            style,
+            is_top,
+        });
+        return;
+    }
+
     match display.inside() {
         DisplayInside::TableRowGroup
         | DisplayInside::TableHeaderGroup
@@ -598,6 +684,7 @@ fn collect_table_cells(
                     row,
                     cursor,
                     cells,
+                    captions,
                     oof_children,
                     rows,
                     columns,
@@ -639,6 +726,7 @@ fn collect_table_cells(
                     row,
                     cursor,
                     cells,
+                    captions,
                     oof_children,
                     rows,
                     columns,
@@ -758,6 +846,7 @@ fn collect_table_cells(
                 node_id,
                 row: row.saturating_sub(1),
                 column: col,
+                is_caption: false,
                 style,
             });
 
