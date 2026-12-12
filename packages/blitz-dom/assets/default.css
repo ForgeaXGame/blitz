@@ -134,8 +134,6 @@ input[type="number" i] {
 
 input[type="range" i] {
     appearance: auto;
-    width: 129px;
-    height: 16px;
     margin: 2px;
     padding: 0;
     border: 0;
