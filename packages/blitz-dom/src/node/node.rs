@@ -1713,12 +1713,8 @@ impl Node {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                     continue;
                 };
-                let x0 = glyph_run.offset();
-                let x1 = x0 + glyph_run.advance();
-                if x_scaled < x0 || x_scaled > x1 {
-                    continue;
-                }
-
+                let run_x0 = glyph_run.offset();
+                let run_x1 = run_x0 + glyph_run.advance();
                 let metrics = glyph_run.run().font_metrics();
                 let baseline = glyph_run.baseline();
                 let font_top = baseline - metrics.ascent;
@@ -1727,6 +1723,8 @@ impl Node {
                 let run_node_id = glyph_run.style().brush.id;
                 if run_node_id == self.id {
                     if !root_pointer_events_none
+                        && x_scaled >= run_x0
+                        && x_scaled <= run_x1
                         && y_scaled >= font_top
                         && y_scaled <= font_bottom
                     {
@@ -1762,11 +1760,29 @@ impl Node {
                             } else {
                                 border.border_bottom_width.0.to_f32_px()
                             };
+                            let border_left = if border.border_left_style.none_or_hidden() {
+                                0.0
+                            } else {
+                                border.border_left_width.0.to_f32_px()
+                            };
+                            let border_right = if border.border_right_style.none_or_hidden() {
+                                0.0
+                            } else {
+                                border.border_right_width.0.to_f32_px()
+                            };
                             let pad_top = padding.padding_top.0.resolve(cb_width).px();
                             let pad_bottom = padding.padding_bottom.0.resolve(cb_width).px();
+                            let pad_left = padding.padding_left.0.resolve(cb_width).px();
+                            let pad_right = padding.padding_right.0.resolve(cb_width).px();
+                            let x0 = run_x0 - (pad_left + border_left) * scale;
+                            let x1 = run_x1 + (pad_right + border_right) * scale;
                             let y0 = font_top - (pad_top + border_top) * scale;
                             let y1 = font_bottom + (pad_bottom + border_bottom) * scale;
-                            if y_scaled >= y0 && y_scaled <= y1 {
+                            if x_scaled >= x0
+                                && x_scaled <= x1
+                                && y_scaled >= y0
+                                && y_scaled <= y1
+                            {
                                 matched = Some(node_id);
                                 break;
                             }

@@ -794,9 +794,10 @@ nobr {
     white-space: nowrap;
 }
 
+/* https://html.spec.whatwg.org/#phrasing-content-3 */
 mark {
-    background: Mark;
-    color: MarkText;
+    background: yellow;
+    color: black;
 }
 
 /* titles */
