@@ -1174,9 +1174,9 @@ pub(crate) fn build_inline_layout_into(
 
     // Create a parley tree builder
     let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
-    // Align ASCII punctuation soft-wrap opportunities (e.g. `/` and negative `-5`)
-    // with Chromium/WebKit rather than raw UAX #14 defaults.
-    builder.set_line_break_override(Some(parley::CHROMIUM_LINE_BREAK_OVERRIDE));
+    let mut uses_unrestricted_breaking =
+        matches!(parley_style.word_break, parley::WordBreak::BreakAll)
+            || matches!(parley_style.line_break, parley::LineBreak::Anywhere);
     if let Some(style) = root_node_style.as_deref() {
         builder.set_base_direction(stylo_to_parley::base_direction(
             style.clone_direction(),
@@ -1227,6 +1227,7 @@ pub(crate) fn build_inline_layout_into(
                 nodes,
                 before_id,
                 &text_transform,
+                &mut uses_unrestricted_breaking,
             );
         }
         for child_id in root_node.flat_children().iter().copied() {
@@ -1236,6 +1237,7 @@ pub(crate) fn build_inline_layout_into(
                 nodes,
                 child_id,
                 &text_transform,
+                &mut uses_unrestricted_breaking,
             );
         }
         if let Some(after_id) = root_node.after() {
@@ -1245,19 +1247,64 @@ pub(crate) fn build_inline_layout_into(
                 nodes,
                 after_id,
                 &text_transform,
+                &mut uses_unrestricted_breaking,
             );
         }
+    }
+
+    // Parley's `CHROMIUM_LINE_BREAK_OVERRIDE` applies Blink's `kAsciiLineBreakTable`
+    // across the whole paragraph, which returns `Some(false)` for all ASCII alphanumeric
+    // pairs and overrides ICU4X `BreakAll` / `line-break: anywhere`. Blink only consults
+    // that table under normal breaking (`word-break != break-all` and `line-break != anywhere`).
+    if !uses_unrestricted_breaking {
+        builder.set_line_break_override(Some(parley::CHROMIUM_LINE_BREAK_OVERRIDE));
     }
 
     text_layout.text = builder.build_into(&mut text_layout.layout);
     return;
 
-    fn build_inline_layout_recursive(
+    
+/// Returns `(has_start_edge, has_end_edge)` indicating whether a non-atomic
+/// inline element may contribute horizontal `margin`, `border`, or `padding`
+/// space in the inline formatting context (CSS 2.1 §9.4.2 / §10.6.1).
+fn inline_has_horizontal_edges(node: &Node) -> (bool, bool) {
+    let Some(styles) = node.primary_styles() else {
+        return (false, false);
+    };
+    let margin = styles.get_margin();
+    let padding = styles.get_padding();
+    let border = styles.get_border();
+
+    let margin_nonzero = |m: &style::values::computed::Margin| match m {
+        style::values::generics::length::GenericMargin::Auto => false,
+        style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
+            !lp.to_length().is_some_and(|l| l.px() == 0.0)
+        }
+        _ => true,
+    };
+    let padding_nonzero = |p: &style::values::computed::NonNegativeLengthPercentage| {
+        !p.0.to_length().is_some_and(|l| l.px() == 0.0)
+    };
+    let border_left =
+        !border.border_left_style.none_or_hidden() && border.border_left_width.0.to_f32_px() > 0.0;
+    let border_right = !border.border_right_style.none_or_hidden()
+        && border.border_right_width.0.to_f32_px() > 0.0;
+
+    let has_start =
+        margin_nonzero(&margin.margin_left) || padding_nonzero(&padding.padding_left) || border_left;
+    let has_end = margin_nonzero(&margin.margin_right)
+        || padding_nonzero(&padding.padding_right)
+        || border_right;
+    (has_start, has_end)
+}
+
+fn build_inline_layout_recursive(
         builder: &mut TreeBuilder<TextBrush>,
         text_transformer: &mut TextTransformer,
         nodes: &crate::NodeTree,
         node_id: NodeId,
         parent_text_transform: &CaseTransform,
+        uses_unrestricted_breaking: &mut bool,
     ) {
         let node = &nodes[node_id];
 
@@ -1318,6 +1365,7 @@ pub(crate) fn build_inline_layout_into(
                                 nodes,
                                 child_id,
                                 &text_transform,
+                                uses_unrestricted_breaking,
                             );
                         }
                         builder.pop_style_span();
@@ -1364,7 +1412,25 @@ pub(crate) fn build_inline_layout_into(
                                     ..Default::default()
                                 });
 
+                            if matches!(style.word_break, parley::WordBreak::BreakAll)
+                                || matches!(style.line_break, parley::LineBreak::Anywhere)
+                            {
+                                *uses_unrestricted_breaking = true;
+                            }
+                            let (has_start_edge, has_end_edge) = inline_has_horizontal_edges(node);
                             builder.push_style_span(style);
+
+                            if has_start_edge {
+                                builder.push_inline_box(InlineBox {
+                                    id: super::inline::InlineBoxItem::InlineStartEdge(node_id).to_u64(),
+                                    kind: InlineBoxKind::InFlow,
+                                    index: 0,
+                                    width: 0.0,
+                                    height: 0.0,
+                                    baseline: Some(0.0),
+                                    vertical_align: Default::default(),
+                                });
+                            }
 
                             if *tag_name == local_name!("wbr") {
                                 builder.push_text("\u{200B}");
@@ -1377,6 +1443,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     before_id,
                                     &text_transform,
+                                    uses_unrestricted_breaking,
                                 );
                             }
 
@@ -1387,6 +1454,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     child_id,
                                     &text_transform,
+                                    uses_unrestricted_breaking,
                                 );
                             }
                             if let Some(after_id) = node.after() {
@@ -1396,7 +1464,20 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     after_id,
                                     &text_transform,
+                                    uses_unrestricted_breaking,
                                 );
+                            }
+
+                            if has_end_edge {
+                                builder.push_inline_box(InlineBox {
+                                    id: super::inline::InlineBoxItem::InlineEndEdge(node_id).to_u64(),
+                                    kind: InlineBoxKind::InFlow,
+                                    index: 0,
+                                    width: 0.0,
+                                    height: 0.0,
+                                    baseline: Some(0.0),
+                                    vertical_align: Default::default(),
+                                });
                             }
 
                             builder.pop_style_span();

@@ -79,8 +79,22 @@ pub(crate) fn draw_inline_backgrounds<'a>(
                 if node_id == inline_root_id {
                     break;
                 }
-                path_scratch.push(node_id);
-                walk_id = doc.get_node(node_id).and_then(|node| node.parent);
+                let Some(node) = doc.get_node(node_id) else {
+                    break;
+                };
+                if node.is_non_atomic_inline() {
+                    path_scratch.push(node_id);
+                } else if !node.is_text_node()
+                    && !node
+                        .primary_styles()
+                        .is_some_and(|s| s.clone_display().is_contents())
+                {
+                    // Stop at any block / atomic box boundary outside the inline
+                    // formatting context (e.g. when `inline_root_id` is an
+                    // anonymous block wrapping inline children of a styled block).
+                    break;
+                }
+                walk_id = node.layout_parent.get().or(node.parent);
             }
             if path_scratch.is_empty() {
                 continue;
