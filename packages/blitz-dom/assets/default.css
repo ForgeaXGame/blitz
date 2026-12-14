@@ -960,6 +960,11 @@ canvas {
     user-select: none;
 }
 
+/* SVG 2 §14.3 / Blink svg.css / Gecko svg.css: non-root <svg> establishes a clipped viewport. */
+svg:not(:root) {
+    overflow: hidden;
+}
+
 iframe:focus,
 body:focus,
 html:focus {
