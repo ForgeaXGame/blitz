@@ -2230,7 +2230,8 @@ impl Node {
                 if id == inline_root_id {
                     return false;
                 }
-                match self.with(id).parent {
+                let node = self.with(id);
+                match node.layout_parent.get().or(node.parent) {
                     Some(parent) => id = parent,
                     None => return false,
                 }
@@ -2259,52 +2260,108 @@ impl Node {
             });
         }
 
-        // One rect per line box: the union of all of the target's fragments on that line
-        Some(layout.lines().filter_map(move |line| {
-            let line_metrics = line.metrics();
-            let mut line_rect: Option<taffy::Rect<f32>> = None;
+        let (pad_left, pad_right, pad_top, pad_bottom, bdr_left, bdr_right, bdr_top, bdr_bottom) =
+            if let Some(styles) = self.primary_styles() {
+                let cb_width = style::values::computed::CSSPixelLength::new(
+                    inline_root.final_layout().content_box_width(),
+                );
+                let padding = styles.get_padding();
+                let border = styles.get_border();
+                let bdr_l = if border.border_left_style.none_or_hidden() {
+                    0.0
+                } else {
+                    border.border_left_width.0.to_f32_px()
+                };
+                let bdr_r = if border.border_right_style.none_or_hidden() {
+                    0.0
+                } else {
+                    border.border_right_width.0.to_f32_px()
+                };
+                let bdr_t = if border.border_top_style.none_or_hidden() {
+                    0.0
+                } else {
+                    border.border_top_width.0.to_f32_px()
+                };
+                let bdr_b = if border.border_bottom_style.none_or_hidden() {
+                    0.0
+                } else {
+                    border.border_bottom_width.0.to_f32_px()
+                };
+                (
+                    padding.padding_left.0.resolve(cb_width).px(),
+                    padding.padding_right.0.resolve(cb_width).px(),
+                    padding.padding_top.0.resolve(cb_width).px(),
+                    padding.padding_bottom.0.resolve(cb_width).px(),
+                    bdr_l,
+                    bdr_r,
+                    bdr_t,
+                    bdr_b,
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            };
 
-            for item in line.items() {
-                match item {
-                    PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        if !is_in_target(glyph_run.style().brush.id) {
-                            continue;
+        // One border-box rect per line box: the union of all of the target's
+        // fragments on that line, expanded by the inline element's own padding
+        // and border (CSSOM View / CSS 2.1 §10.6.1).
+        let mut rects: Vec<taffy::Rect<f32>> = layout
+            .lines()
+            .filter_map(|line| {
+                let mut line_rect: Option<taffy::Rect<f32>> = None;
+
+                for item in line.items() {
+                    match item {
+                        PositionedLayoutItem::GlyphRun(glyph_run) => {
+                            if !is_in_target(glyph_run.style().brush.id) {
+                                continue;
+                            }
+                            let x0 = glyph_run.offset();
+                            let x1 = x0 + glyph_run.advance();
+                            let metrics = glyph_run.run().font_metrics();
+                            let baseline = glyph_run.baseline();
+                            let y0 = baseline - metrics.ascent;
+                            let y1 = baseline + metrics.descent;
+                            union(&mut line_rect, x0, y0, x1, y1);
                         }
-                        let x0 = glyph_run.offset();
-                        let x1 = x0 + glyph_run.advance();
-                        // Use the line box's block extent rather than the
-                        // run's font ascent/descent: fonts with small
-                        // typographic metrics would otherwise produce rects
-                        // that clip the rendered glyphs. This matches the
-                        // geometry used for text selection highlights.
-                        let y0 = line_metrics.block_min_coord;
-                        let y1 = line_metrics.block_max_coord;
-                        union(&mut line_rect, x0, y0, x1, y1);
-                    }
-                    PositionedLayoutItem::InlineBox(inline_box) => {
-                        if !is_in_target(NodeId::from_u64(inline_box.id)) {
-                            continue;
+                        PositionedLayoutItem::InlineBox(inline_box) => {
+                            let crate::layout::inline::InlineBoxItem::Node(box_node_id) =
+                                crate::layout::inline::InlineBoxItem::from_u64(inline_box.id)
+                            else {
+                                continue;
+                            };
+                            if !is_in_target(box_node_id) {
+                                continue;
+                            }
+                            let x0 = inline_box.x;
+                            let y0 = inline_box.y;
+                            union(
+                                &mut line_rect,
+                                x0,
+                                y0,
+                                x0 + inline_box.width,
+                                y0 + inline_box.height,
+                            );
                         }
-                        let x0 = inline_box.x;
-                        let y0 = inline_box.y;
-                        union(
-                            &mut line_rect,
-                            x0,
-                            y0,
-                            x0 + inline_box.width,
-                            y0 + inline_box.height,
-                        );
                     }
                 }
-            }
 
-            line_rect.map(|rect| taffy::Rect {
-                left: origin_x + rect.left / scale,
-                top: origin_y + rect.top / scale,
-                right: origin_x + rect.right / scale,
-                bottom: origin_y + rect.bottom / scale,
+                line_rect.map(|rect| taffy::Rect {
+                    left: origin_x + rect.left / scale,
+                    top: origin_y + rect.top / scale - pad_top - bdr_top,
+                    right: origin_x + rect.right / scale,
+                    bottom: origin_y + rect.bottom / scale + pad_bottom + bdr_bottom,
+                })
             })
-        }))
+            .collect();
+
+        if let Some(first) = rects.first_mut() {
+            first.left -= pad_left + bdr_left;
+        }
+        if let Some(last) = rects.last_mut() {
+            last.right += pad_right + bdr_right;
+        }
+
+        Some(rects.into_iter())
     }
 
     /// CSSOM View's `offsetLeft`/`offsetTop`: the offset of this node's border box from the
