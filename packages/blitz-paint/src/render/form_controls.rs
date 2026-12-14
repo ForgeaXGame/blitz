@@ -639,24 +639,89 @@ impl super::BlitzDomPainter<'_, '_> {
                 self.initial_y + rect[1] * self.scale,
             ));
             let bounds = kurbo::Rect::new(0.0, 0.0, rect[2] * self.scale, rect[3] * self.scale);
-            let dark = node
-                .primary_styles()
-                .is_some_and(|style| self.dom.style_uses_dark_color_scheme(&style));
-            let (face, border, selection) = if dark {
-                (
-                    Color::from_rgb8(45, 45, 45),
-                    Color::from_rgb8(100, 100, 100),
-                    Color::from_rgb8(38, 79, 120),
-                )
-            } else {
-                (
-                    Color::WHITE,
-                    Color::from_rgb8(100, 100, 100),
-                    Color::from_rgb8(180, 213, 255),
-                )
-            };
-            scene.fill(Fill::NonZero, transform, face, None, &bounds);
-            scene.stroke(&Stroke::new(self.scale), transform, border, None, &bounds);
+            let dark_default_face = Color::from_rgb8(30, 41, 59);
+            let (face, border, selection, corner_radius, text_pad_left) =
+                if let Some(style) = node.primary_styles() {
+                    let current_color = style.clone_color();
+                    let text_color = current_color.as_srgb_color();
+                    let authored_bg = style
+                        .get_background()
+                        .background_color
+                        .resolve_to_absolute(&current_color)
+                        .as_srgb_color();
+                    let dark_scheme = self.dom.style_uses_dark_color_scheme(&style);
+                    let face = if authored_bg.components[3] >= 0.5 {
+                        Color::new([
+                            authored_bg.components[0],
+                            authored_bg.components[1],
+                            authored_bg.components[2],
+                            1.0,
+                        ])
+                    } else if dark_scheme
+                        || contrast_ratio(text_color, Color::WHITE)
+                            < contrast_ratio(text_color, dark_default_face)
+                    {
+                        dark_default_face
+                    } else {
+                        Color::WHITE
+                    };
+                    let is_dark_surface = contrast_ratio(face, Color::WHITE)
+                        > contrast_ratio(face, Color::from_rgb8(45, 45, 45));
+                    let bdr = style.get_border();
+                    let authored_border = if !bdr.border_top_style.none_or_hidden()
+                        && bdr.border_top_width.0.to_f32_px() > 0.0
+                    {
+                        let c = bdr
+                            .border_top_color
+                            .resolve_to_absolute(&current_color)
+                            .as_srgb_color();
+                        (c.components[3] > 0.0).then_some(c)
+                    } else {
+                        None
+                    };
+                    let border = authored_border.unwrap_or_else(|| {
+                        if is_dark_surface {
+                            Color::from_rgb8(71, 85, 105)
+                        } else {
+                            Color::from_rgb8(100, 100, 100)
+                        }
+                    });
+                    let selection = if is_dark_surface {
+                        Color::from_rgb8(38, 79, 120)
+                    } else {
+                        Color::from_rgb8(180, 213, 255)
+                    };
+                    let radius_px = f64::from(
+                        bdr.border_top_left_radius
+                            .0
+                            .width
+                            .0
+                            .resolve(style::values::computed::CSSPixelLength::new(rect[2] as f32))
+                            .px(),
+                    )
+                    .clamp(0.0, 8.0);
+                    let pad_l = f64::from(
+                        style
+                            .get_padding()
+                            .padding_left
+                            .0
+                            .resolve(style::values::computed::CSSPixelLength::new(rect[2] as f32))
+                            .px(),
+                    )
+                    .clamp(4.0, 12.0);
+                    (face, border, selection, radius_px * self.scale, pad_l * self.scale)
+                } else {
+                    (
+                        Color::WHITE,
+                        Color::from_rgb8(100, 100, 100),
+                        Color::from_rgb8(180, 213, 255),
+                        0.0,
+                        4.0 * self.scale,
+                    )
+                };
+            let popup_shape = bounds.to_rounded_rect(corner_radius);
+            scene.fill(Fill::NonZero, transform, face, None, &popup_shape);
+            scene.push_clip_layer(Fill::NonZero, transform, &popup_shape);
             for (index, (option, layout)) in select.choices.iter().enumerate() {
                 let top = index as f64 * select.row_height() * self.scale;
                 if top + select.row_height() * self.scale > bounds.height() {
@@ -694,7 +759,7 @@ impl super::BlitzDomPainter<'_, '_> {
                     self.dom,
                     transform
                         * Affine::translate((
-                            4.0 * self.scale,
+                            text_pad_left,
                             top + (select.row_height() * self.scale - f64::from(layout.height()))
                                 / 2.0,
                         )),
@@ -707,6 +772,14 @@ impl super::BlitzDomPainter<'_, '_> {
                     scene.pop_layer();
                 }
             }
+            scene.pop_layer();
+            scene.stroke(
+                &Stroke::new(self.scale),
+                transform,
+                border,
+                None,
+                &bounds.inset(-0.5 * self.scale).to_rounded_rect(corner_radius),
+            );
         }
     }
 }
